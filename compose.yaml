@@ -1,0 +1,127 @@
+name: decentralized-payment-system
+
+services:
+  postgres:
+    image: postgres:19.0-bookworm
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-payment_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-payment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment-dev-only}
+    ports:
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./infra/postgres/migrations/001_create_payments.sql:/docker-entrypoint-initdb.d/001_create_payments.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    cpus: ${POSTGRES_CPUS:-2.0}
+    mem_limit: ${POSTGRES_MEMORY:-2g}
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_USER: ${POSTGRES_USER:-payment}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:-payment-dev-only}
+    command:
+      - --datasource.uri=postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
+      - --web.listen-address=:9187
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9187/metrics"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+      start_period: 5s
+    cpus: ${EXPORTER_CPUS:-0.25}
+    mem_limit: ${EXPORTER_MEMORY:-256m}
+
+  lgtm:
+    image: grafana/otel-lgtm:0.42.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin-dev-only}
+    ports:
+      - "${GRAFANA_BIND_ADDRESS:-127.0.0.1}:3000:3000"
+      - "${OTLP_BIND_ADDRESS:-127.0.0.1}:4317:4317"
+      - "${OTLP_BIND_ADDRESS:-127.0.0.1}:4318:4318"
+      - "${PROMETHEUS_BIND_ADDRESS:-127.0.0.1}:9090:9090"
+    volumes:
+      - lgtm-data:/data
+      - ./infra/observability/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+    cpus: ${LGTM_CPUS:-2.0}
+    mem_limit: ${LGTM_MEMORY:-4g}
+
+  api:
+    profiles: [app, load]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-payment}:${POSTGRES_PASSWORD:-payment-dev-only}@postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
+      EVM_RPC_URL: ${EVM_RPC_URL:-http://host.docker.internal:8545}
+      EVM_CHAIN_ID: ${EVM_CHAIN_ID:-31337}
+      EVM_CONFIRMATIONS: ${EVM_CONFIRMATIONS:-2}
+      EVM_RPC_TIMEOUT: ${EVM_RPC_TIMEOUT:-5s}
+      RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-5s}
+      DB_POOL_MAX_CONNS: ${DB_POOL_MAX_CONNS:-32}
+      DB_POOL_MAX_IDLE_CONNS: ${DB_POOL_MAX_IDLE_CONNS:-8}
+      DB_CONN_MAX_LIFETIME: ${DB_CONN_MAX_LIFETIME:-30m}
+      API_KEY: ${API_KEY:?Set API_KEY in .env}
+      OTEL_SERVICE_NAME: decentralized-payment-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://lgtm:4318}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1.0}
+    ports:
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    cpus: ${APP_CPUS:-2.0}
+    mem_limit: ${APP_MEMORY:-2g}
+
+  k6:
+    profiles: [load]
+    image: grafana/k6:2.4.0
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      BASE_URL: ${BASE_URL:-http://api:8080}
+      API_KEY: ${API_KEY:?Set API_KEY in .env}
+      JOURNEYS_PER_SEC: ${JOURNEYS_PER_SEC:-5}
+      HOLD_SECONDS: ${HOLD_SECONDS:-30}
+      RUN_PHASE: ${RUN_PHASE:-measure}
+      RUN_ID: ${RUN_ID:-manual-run}
+      RESULTS_DIR: /results/${RUN_ID:-manual-run}
+      K6_OTEL_SERVICE_NAME: k6-payment-intent
+      K6_OTEL_METRIC_PREFIX: k6_
+      K6_OTEL_EXPORTER_PROTOCOL: http/protobuf
+      K6_OTEL_HTTP_EXPORTER_ENDPOINT: ${K6_OTEL_HTTP_EXPORTER_ENDPOINT:-lgtm:4318}
+      K6_OTEL_HTTP_EXPORTER_INSECURE: "true"
+    volumes:
+      - ./load/k6:/scripts:ro
+      - ${RUN_OUTPUT_DIR:-./results}:/results
+    command: ["run", "--out", "opentelemetry", "/scripts/payment-intent.js"]
+    cpus: ${K6_CPUS:-2.0}
+    mem_limit: ${K6_MEMORY:-3g}
+
+volumes:
+  postgres-data:
+  lgtm-data:

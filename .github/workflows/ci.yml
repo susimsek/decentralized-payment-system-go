@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go quality checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify formatting
+        run: test -z "$(gofmt -l ./cmd ./internal)"
+      - name: Run Go tests with coverage
+        run: go test -coverpkg=./... -coverprofile=coverage.out ./...
+      - name: Run Go vet
+        run: go vet ./...
+      - name: Install pinned golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+      - name: Run golangci-lint
+        run: "$(go env GOPATH)/bin/golangci-lint run ./..."
+      - name: Analyze with SonarCloud
+        if: ${{ env.SONAR_TOKEN != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: SonarSource/sonarqube-scan-action@v7
+        with:
+          args: -Dsonar.qualitygate.wait=true
+
+  container:
+    name: Container build (${{ matrix.architecture }})
+    needs: go
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Build container image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: decentralized-payment-system-go:${{ matrix.architecture }}-ci
+      - name: Smoke-check image user, health probe, and executable
+        env:
+          IMAGE: decentralized-payment-system-go:${{ matrix.architecture }}-ci
+        run: |
+          test "$(docker image inspect "$IMAGE" --format '{{.Config.User}}')" = "65532:65532"
+          docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck}}' | grep -Fq 'readyz'
+          set +e
+          output="$(docker run --rm "$IMAGE" 2>&1)"
+          status=$?
+          set -e
+          test "$status" -ne 0
+          printf '%s\n' "$output" | grep -Fq 'DATABASE_URL is required'
+
+  helm:
+    name: Validate Helm chart
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - name: Lint and render chart
+        run: |
+          cmp load/k6/payment-intent.js helm/payment-api/files/payment-intent.js
+          helm lint helm/payment-api
+          helm template payment-api helm/payment-api > /dev/null
+          helm template payment-api helm/payment-api --set k6.enabled=true > /dev/null
+          helm template payment-api helm/payment-api --set ingress.enabled=true --set autoscaling.enabled=true > /dev/null

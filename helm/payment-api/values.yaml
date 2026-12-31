@@ -1,0 +1,106 @@
+replicaCount: 1
+revisionHistoryLimit: 10
+terminationGracePeriodSeconds: 30
+image:
+  repository: decentralized-payment-system-go
+  pullPolicy: IfNotPresent
+  tag: latest
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+service:
+  type: ClusterIP
+  port: 8080
+containerPort: 8080
+existingSecret: payment-api-secrets
+secretKeys:
+  databaseURL: database-url
+  evmRPCURL: evm-rpc-url
+  apiKey: api-key
+chain:
+  id: "31337"
+  confirmations: "2"
+  rpcTimeout: 5s
+  reconcileInterval: 5s
+databasePool:
+  maxOpenConnections: 32
+  maxIdleConnections: 8
+  connectionMaxLifetime: 30m
+telemetry:
+  serviceName: decentralized-payment-api
+  otlpEndpoint: http://otel-lgtm:4318
+  k6Endpoint: otel-lgtm:4318
+  traceSampler: parentbased_traceidratio
+  traceSamplerArg: "1.0"
+probes:
+  livenessPath: /livez
+  readinessPath: /readyz
+  startup:
+    periodSeconds: 5
+    failureThreshold: 30
+  liveness:
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 10
+    failureThreshold: 3
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+nodeSelector: {}
+tolerations: []
+affinity: {}
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: payments.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 80
+k6:
+  enabled: false
+  image:
+    repository: grafana/k6
+    tag: "2.4.0"
+    pullPolicy: IfNotPresent
+  scriptKey: payment-intent.js
+  journeysPerSecond: 5
+  holdSeconds: 30
+  runId: manual-run
+  apiKeySecretKey: api-key
+  existingResultsPVC: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi

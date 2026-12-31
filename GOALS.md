@@ -1,0 +1,46 @@
+# Decentralized Payment System with Go — Goals
+
+## Objective
+
+Build a Go service that creates payment intents and tracks native-asset transfers signed by users on one configured EVM network. The API owns intent and reconciliation state; users retain custody and submit their own signed transactions. The service never stores keys or controls funds.
+
+The project also provides a repeatable performance and operations environment for this payment API: PostgreSQL, k6, OpenTelemetry/LGTM, CI quality gates, a container image, Compose, and a Helm chart.
+
+## Initial product scope
+
+- One configured EVM chain and native-asset transfers.
+- Payment intent creation with payer, recipient, smallest-unit amount, expiry policy, and idempotency key.
+- Client submission of a signed transaction hash after wallet broadcast.
+- Server verification of chain ID, recovered sender, recipient, exact value, and native-transfer shape.
+- Durable payment state and append-only status history in PostgreSQL.
+- Background receipt reconciliation, confirmation depth, failed-receipt handling, and reorg detection.
+- Typed API models, generated OpenAPI, health/readiness, RFC 9457 errors, structured logs, and OTLP telemetry.
+- k6 journeys for payment creation, transaction attachment, and status reads. A controlled local-chain test is distinct from public-network end-to-end latency.
+
+## Acceptance criteria
+
+- Payment amounts are positive base-10 integer strings in the native asset's smallest unit; no floating-point amount enters the API, persistence, telemetry, or k6 checks.
+- Repeating an intent request with the same idempotency key and same parameters returns the existing payment. Reusing the key with different parameters is a conflict, including under concurrent requests.
+- A transaction hash is unique and is attached only after RPC verification establishes the configured chain, expected payer, recipient, exact value, and no contract calldata.
+- State transitions and append-only payment events are recorded atomically. Transaction submission alone does not mark a payment as confirmed.
+- Only a successful receipt meeting the configured confirmation policy becomes confirmed. Failed receipts remain failed. Temporary RPC errors do not produce a payment failure. A missing or changed confirmed receipt is recorded as a reorg and is reconciled again.
+- API errors use `application/problem+json` with `type`, `title`, `status`, `detail`, a stable UPPER_SNAKE_CASE `code`, and a UTC `timestamp`; field errors use `violations` containing `field`, `code`, and `message`.
+- JSON uses camelCase; API timestamps are UTC RFC 3339 values. OpenAPI is generated from typed Huma operations and matches observable HTTP behavior.
+- PostgreSQL changes use versioned SQL migrations and constraints. The application never auto-migrates, resets, or seeds payment records.
+- CI runs formatting, Go tests with coverage, static analysis, SonarCloud quality gate, container build/smoke checks, and Helm lint/render checks.
+- Application and k6 telemetry use OTLP with bounded labels. Readiness checks required dependencies; liveness does not depend on them.
+- k6 results include offered arrival rate, completed journeys, request and journey latency percentiles, errors, dropped iterations, service/database/generator limits, chain fixture, and run metadata.
+
+## Quality and measurement rule
+
+Correctness, data integrity, and safe key handling take priority over throughput. Performance comparisons must use the same application version, database fixture, chain fixture, confirmation policy, workload, resource limits, and telemetry settings across repetitions. Keep local EVM API throughput separate from public-network submission and confirmation latency. A load generator or database bottleneck must be identified before attributing a limit to the API.
+
+Run focused checks as code changes. Run a benchmark only when requested; a build or smoke check is not a performance result. Preserve raw runs and state exactly which environment and workload produced each report.
+
+## Non-goals for the first version
+
+- Creating a blockchain, consensus protocol, wallet, bridge, exchange, or token contract.
+- Custodial accounts, private-key storage, signing, or server-side transaction broadcasting.
+- ERC-20 payments, swaps, fiat/card processing, chargebacks, or payment-card data storage.
+- Claiming financial, legal, or regulatory certification.
+- Treating a public RPC provider's latency, uptime, or finality as a stable benchmark input.

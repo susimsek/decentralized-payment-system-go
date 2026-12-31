@@ -1,0 +1,62 @@
+# Architecture
+
+## Boundary
+
+The API is a coordinator and observer for client-signed EVM native-asset transfers. It creates payment intents, validates transaction data through read-only JSON-RPC, stores payment state, and reconciles receipts. A wallet remains responsible for signing and broadcasting.
+
+## Runtime flow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Fiber and Huma API
+    participant Service
+    participant DB as PostgreSQL
+    participant Wallet
+    participant Chain as EVM RPC
+    participant Worker as Receipt reconciler
+
+    Client->>API: Create intent + Idempotency-Key
+    API->>Service: Validate addresses and integer amount
+    Service->>DB: Insert payment + initial event
+    DB-->>Client: Intent ID and payment details
+    Client->>Wallet: Build and sign native transfer
+    Wallet->>Chain: Broadcast signed transaction
+    Client->>API: Attach transaction hash
+    API->>Chain: Verify chain, sender, recipient, amount
+    API->>DB: Store hash + submitted event
+    Worker->>DB: Read bounded reconciliation batch
+    Worker->>Chain: Read receipt and chain head
+    Worker->>DB: Atomically update status + append event
+    Client->>API: Read payment status
+    API->>DB: Read latest state
+```
+
+## Package responsibilities
+
+- `controller`: Fiber routes, Huma operations, API-key boundary, validation and Problem Details mapping.
+- `service`: intent creation, idempotency behavior, transaction attachment, and state reconciliation policy.
+- `repository`: PostgreSQL operations and atomic payment/event updates.
+- `chain`: read-only EVM RPC calls, chain identity, transaction verification, receipts, and confirmation depth.
+- `worker`: bounded periodic reconciliation and shutdown-aware scheduling.
+- `telemetry`: OTLP providers, runtime metrics, structured log bridge, and graceful shutdown.
+
+## Persistence
+
+`payments` is the current state projection. `payment_events` is append-only and records each state transition. Amount is stored as `NUMERIC(78,0)`; API values remain decimal integer strings. Unique constraints protect idempotency keys and transaction hashes. Migrations are applied explicitly and do not reset data.
+
+## State model
+
+```text
+pending -> submitted -> confirmed
+                     -> failed
+                     -> reorged -> submitted/confirmed
+```
+
+`pending` means the intent exists. `submitted` means a matching transaction is known but is not yet final under the configured policy. `confirmed` requires a successful receipt and sufficient chain depth. `failed` means the canonical receipt reports failure. `reorged` records that a previously observed receipt was removed or changed; reconciliation can later confirm the transaction again.
+
+Temporary RPC/provider errors do not change payment state. Payment confirmation depth is a chain-specific operational setting and must be selected for the target network before production use.
+
+## Security boundary
+
+The initial API key is a single service credential for the MVP. It does not provide merchant-scoped authentication or authorization. The server does not accept private keys, sign transactions, or call transaction-broadcast RPC methods. Production identity, rate limiting, merchant isolation, and provider security need an explicit design before exposing the API publicly.

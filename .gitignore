@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+coverage.out
+coverage.html
+results/
+dist/
+*.prof
+*.test
+*.out
+vendor/
+.DS_Store

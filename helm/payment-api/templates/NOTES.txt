@@ -1,0 +1,7 @@
+The API is available through service {{ include "payment-api.fullname" . }} on port {{ .Values.service.port }}.
+
+Create the referenced Secret before installing the chart. It must contain keys {{ .Values.secretKeys.databaseURL }}, {{ .Values.secretKeys.evmRPCURL }}, and {{ .Values.secretKeys.apiKey }}.
+The EVM RPC endpoint must report chain ID {{ .Values.chain.id }}.
+
+To run the optional k6 workload, upgrade with --set k6.enabled=true. Its script is packaged with this chart.
+The k6 Job writes summary and run metadata to ephemeral pod storage by default. Copy the files from the completed k6 pod before deleting it, or configure k6.existingResultsPVC to persist the artifacts. OTLP metrics remain in the configured observability backend.

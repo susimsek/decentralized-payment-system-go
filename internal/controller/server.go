@@ -1,0 +1,214 @@
+package controller
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humafiber"
+	fiberotel "github.com/gofiber/contrib/v3/otel"
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
+	"github.com/susimsek/decentralized-payment-system-go/internal/message"
+	"github.com/susimsek/decentralized-payment-system-go/internal/service"
+)
+
+type DependencyProbe func(context.Context) error
+
+type Server struct {
+	payments *service.Payments
+	apiKey   string
+	ready    DependencyProbe
+}
+
+func NewServer(payments *service.Payments, apiKey string, ready DependencyProbe) *Server {
+	return &Server{payments: payments, apiKey: apiKey, ready: ready}
+}
+
+type PaymentInput struct {
+	IdempotencyKey string `header:"Idempotency-Key" minLength:"8" maxLength:"128"`
+	Body           struct {
+		PayerAddress     string `json:"payerAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x1111111111111111111111111111111111111111"`
+		RecipientAddress string `json:"recipientAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x2222222222222222222222222222222222222222"`
+		AmountWei        string `json:"amountWei" minLength:"1" maxLength:"78" pattern:"^[1-9][0-9]{0,77}$" example:"1000000000000000000"`
+	}
+}
+
+type PaymentIDInput struct {
+	ID string `path:"id" format:"uuid"`
+}
+
+type SubmitInput struct {
+	ID   string `path:"id" format:"uuid"`
+	Body struct {
+		TransactionHash string `json:"transactionHash" minLength:"66" maxLength:"66" pattern:"^0x[0-9a-fA-F]{64}$" example:"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
+	}
+}
+
+type PaymentOutput struct {
+	Location string `header:"Location"`
+	Body     PaymentResponse
+}
+
+type PaymentResponse struct {
+	ID               uuid.UUID `json:"id" format:"uuid"`
+	ChainID          uint64    `json:"chainId"`
+	PayerAddress     string    `json:"payerAddress"`
+	RecipientAddress string    `json:"recipientAddress"`
+	AmountWei        string    `json:"amountWei"`
+	Status           string    `json:"status" enum:"pending,submitted,confirmed,failed,reorged"`
+	TransactionHash  *string   `json:"transactionHash,omitempty"`
+	CreatedAt        time.Time `json:"createdAt" format:"date-time"`
+	UpdatedAt        time.Time `json:"updatedAt" format:"date-time"`
+}
+
+func (s *Server) Handler() *fiber.App {
+	huma.ValidateStrictCasing = true
+	app := fiber.New(fiber.Config{
+		AppName: "Decentralized Payment API", CaseSensitive: true,
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			status := http.StatusInternalServerError
+			var fiberError *fiber.Error
+			if errors.As(err, &fiberError) {
+				status = fiberError.Code
+			}
+			return writeProblem(c, newProblem(status, ""))
+		},
+	})
+	app.Use(fiberotel.New())
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
+		Probe: func(c fiber.Ctx) bool {
+			ctx, cancel := context.WithTimeout(c.Context(), 2*time.Second)
+			defer cancel()
+			return s.ready(ctx) == nil
+		},
+	}))
+	app.Use("/v1", func(c fiber.Ctx) error {
+		provided := c.Get("X-API-Key")
+		if len(provided) != len(s.apiKey) || subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiKey)) != 1 {
+			return writeProblem(c, newProblem(http.StatusUnauthorized, ""))
+		}
+		return c.Next()
+	})
+	config := huma.DefaultConfig("Decentralized Payment API", "0.1.0")
+	config.AllowAdditionalPropertiesByDefault = true
+	config.CreateHooks = nil
+	config.Info.Description = "Creates and tracks non-custodial native-asset payments on one configured EVM network."
+	config.Tags = []*huma.Tag{{Name: "Payments", Description: "Payment intent and transaction lifecycle."}}
+	config.Transformers = append(config.Transformers, func(ctx huma.Context, _ string, value any) (any, error) {
+		if problem, ok := value.(*Problem); ok {
+			localizeProblem(problem, humafiber.Unwrap(ctx))
+		}
+		return value, nil
+	})
+	config.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"apiKey": {Type: "apiKey", In: "header", Name: "X-API-Key", Description: "Development service API key."},
+	}
+	api := humafiber.New(app, config)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "createPayment", Method: http.MethodPost, Path: "/v1/payments",
+		Summary: "Create a payment intent", Tags: []string{"Payments"},
+		Description:   "Creates an idempotent native-asset payment intent. Amount is expressed in the asset's smallest unit.",
+		DefaultStatus: http.StatusCreated, Security: []map[string][]string{{"apiKey": {}}},
+		Errors: []int{http.StatusBadRequest, http.StatusConflict, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
+	}, s.create)
+	huma.Register(api, huma.Operation{
+		OperationID: "submitPaymentTransaction", Method: http.MethodPost, Path: "/v1/payments/{id}/transaction",
+		Summary: "Submit a signed transaction hash", Tags: []string{"Payments"},
+		Description: "Associates a client-signed transaction hash after verifying chain, sender, recipient, and amount.",
+		Security:    []map[string][]string{{"apiKey": {}}},
+		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
+	}, s.submit)
+	huma.Register(api, huma.Operation{
+		OperationID: "getPayment", Method: http.MethodGet, Path: "/v1/payments/{id}",
+		Summary: "Get a payment", Tags: []string{"Payments"},
+		Description: "Returns the latest persisted payment status. Confirmation updates are made by the chain reconciler.",
+		Security:    []map[string][]string{{"apiKey": {}}},
+		Errors:      []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized},
+	}, s.get)
+	return app
+}
+
+func (s *Server) create(ctx context.Context, input *PaymentInput) (*PaymentOutput, error) {
+	payment, err := s.payments.Create(ctx, service.CreatePayment{
+		IdempotencyKey: input.IdempotencyKey, Payer: input.Body.PayerAddress,
+		Recipient: input.Body.RecipientAddress, AmountWei: input.Body.AmountWei,
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return output(payment, "/v1/payments/"+payment.ID.String()), nil
+}
+
+func (s *Server) submit(ctx context.Context, input *SubmitInput) (*PaymentOutput, error) {
+	id, err := uuid.Parse(input.ID)
+	if err != nil {
+		return nil, huma.Error400BadRequest("Payment ID must be a UUID.")
+	}
+	payment, err := s.payments.Submit(ctx, id, input.Body.TransactionHash)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return output(payment, ""), nil
+}
+
+func (s *Server) get(ctx context.Context, input *PaymentIDInput) (*PaymentOutput, error) {
+	id, err := uuid.Parse(input.ID)
+	if err != nil {
+		return nil, huma.Error400BadRequest("Payment ID must be a UUID.")
+	}
+	payment, err := s.payments.Get(ctx, id)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return output(payment, ""), nil
+}
+
+func output(payment entity.Payment, location string) *PaymentOutput {
+	return &PaymentOutput{Location: location, Body: PaymentResponse{
+		ID: payment.ID, ChainID: payment.ChainID, PayerAddress: payment.PayerAddress,
+		RecipientAddress: payment.RecipientAddress, AmountWei: payment.AmountWei,
+		Status: payment.Status, TransactionHash: payment.TransactionHash,
+		CreatedAt: payment.CreatedAt.UTC(), UpdatedAt: payment.UpdatedAt.UTC(),
+	}}
+}
+
+func mapError(err error) error {
+	switch {
+	case errors.Is(err, service.ErrNotFound):
+		return huma.Error404NotFound("")
+	case errors.Is(err, service.ErrConflict):
+		return huma.Error409Conflict("")
+	case errors.Is(err, service.ErrInvalid):
+		var fieldError *service.FieldError
+		if errors.As(err, &fieldError) {
+			problem := newProblem(http.StatusUnprocessableEntity, "")
+			messageKey := validationMessageKey("INVALID_VALUE", fieldError.Field)
+			problem.Violations = []Violation{{
+				Field: fieldError.Field, Code: "INVALID_VALUE", Message: message.Text("en", messageKey), messageKey: messageKey,
+			}}
+			return problem
+		}
+		return huma.Error422UnprocessableEntity("")
+	default:
+		return huma.Error503ServiceUnavailable("")
+	}
+}
+
+func writeProblem(ctx fiber.Ctx, problem *Problem) error {
+	localizeProblem(problem, ctx)
+	body, err := json.Marshal(problem)
+	if err != nil {
+		return ctx.SendStatus(http.StatusInternalServerError)
+	}
+	ctx.Set(fiber.HeaderContentType, "application/problem+json")
+	return ctx.Status(problem.Status).Send(body)
+}

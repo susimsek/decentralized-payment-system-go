@@ -1,0 +1,189 @@
+---
+name: code-quality
+description: Review and improve the Go payment service for correctness, payment safety, idiomatic framework use, maintainability, and measurable runtime behavior.
+---
+
+# Code Quality
+
+## Scope and purpose
+
+Improve the payment application with the smallest change that clearly improves correctness, security, maintainability, or measured performance. Preserve the documented API, payment lifecycle, persistence invariants, and operations behavior unless the user requests a contract change.
+
+## Workflow
+
+1. Read the relevant source, tests, migrations, deployment configuration, `AGENTS.md`, `GOALS.md`, and `PLANS.md` before changing behavior.
+2. Trace the full request/state path through controller, service, repository, chain adapter, worker, database, API schema, and telemetry where applicable.
+3. Identify concrete defects, redundant work, stale branches, unsafe assumptions, and missing evidence. Prioritize payment correctness and data/security risks, then maintainability, then measured performance.
+4. Prefer Fiber, Huma, GORM, go-ethereum, and the standard library when their behavior meets this project's contract. Check Context7 and official documentation for version-sensitive or unsettled APIs.
+5. Apply the smallest reviewable change. Add a focused characterization test before a behavior-changing refactor when current behavior is not covered.
+6. Run focused tests/checks with disposable PostgreSQL and local EVM fixtures when requested or needed for an authorized implementation. Report precisely what ran and what remains unverified.
+
+Identify duplicated business knowledge rather than merging syntax that only looks similar. Trace questionable branches to their callers and verify their observable effect before removing them. Explain confirmed bug fixes separately from behavior-preserving refactors.
+
+Do not infer improvement from fewer lines, fewer conditionals, or newer syntax. Do not run a performance benchmark or replace retained results unless the user requests it. Do not turn a narrow fix into an unrelated cleanup.
+
+## Engineering principles
+
+### Language versions and tooling
+
+- Use the Go version and pinned dependencies declared in `go.mod` and CI. Do not upgrade versions, enable preview behavior, or add packages solely to modernize syntax.
+- Use `gofmt`, focused tests, `go vet`, and the configured golangci-lint analyzers as review aids. Inspect each suggestion for behavior, error propagation, cancellation, allocation, and concurrency effects.
+- Prefer standard-library helpers, typed errors, and clear control flow where they preserve observable behavior. Keep Go package names lowercase and identifiers MixedCaps with standard initialisms (`ID`, `URL`, `HTTP`, `RPC`, `API`).
+- Measure performance against an identified payment workload with fixed inputs, fixtures, versions, resources, and telemetry settings. Report throughput and latency with generator and database saturation evidence.
+
+### Naming and source files
+
+- Keep package names short, descriptive, and aligned with directories. Name domain files by subject (`payment.go`, `reconciler.go`, `client.go`), adding implementation suffixes only to distinguish real alternatives.
+- Name request and response types for their role, such as `CreatePaymentRequest` and `PaymentResponse`; avoid repeating package names in exported identifiers.
+- Keep files navigable rather than enforcing one type per file. Split a file when responsibilities become clearer, not for symmetry.
+- Use `_test.go` for Go tests; use platform suffixes only for build selection.
+
+### Design principles
+
+- **Single responsibility:** controllers translate HTTP, services coordinate use cases, repositories own SQL, chain adapters own JSON-RPC, and workers schedule reconciliation.
+- **Open/closed:** extend the owning validation, error, state, or config location for an actual requirement; do not create plugin systems for hypothetical future chains or payment methods.
+- **Liskov substitution:** fakes and alternate adapters must honor cancellation, errors, idempotency, and state semantics of the consumer contract.
+- **Interface segregation:** expose only methods the consumer needs; avoid broad chain or repository interfaces that mirror a concrete implementation.
+- **Dependency inversion:** keep service logic independent of concrete GORM and RPC types where substitution or test isolation is useful. Wire concrete adapters at application boundaries; avoid layers that only forward calls.
+- **DRY:** remove duplicated business knowledge, such as status transitions or error mappings, while keeping separate syntax where framework behavior differs.
+- **KISS:** use explicit state transitions, clear domain errors, and small SQL operations. Avoid clever encoding, generic orchestration frameworks, and hidden model hooks.
+- **YAGNI:** implement the configured chain/native asset and current payment lifecycle. Do not add token standards, custody, key management, multi-chain plugin registries, caches, queues, or distributed locking without a concrete requirement.
+
+## Review checklist
+
+- **Correctness:** ordinary, duplicate, invalid, concurrent, pending, failed, confirmed, unavailable-RPC, and reorg paths have explicit outcomes. Check status transitions and errors end to end.
+- **Amount integrity:** accept only positive canonical base-10 integer strings within `NUMERIC(78,0)`; never convert through `float32` or `float64`.
+- **Transaction integrity:** match configured chain ID, recovered sender, recipient, exact value, native-transfer shape, receipt status, receipt block identity, and configured confirmation depth.
+- **Idempotency/concurrency:** same key and same input returns the original payment; same key with different input conflicts. Unique database constraints and transaction behavior remain effective under races.
+- **Security:** never accept, derive, store, use, or log private keys. Do not expose API keys, credentials, raw RPC/provider errors, stack traces, signed payloads, or internal SQL through client errors or telemetry.
+- **Persistence:** event history is append-only; a state update and its event commit atomically. Check constraints, indexes, isolation, context propagation, query bounds, and migration compatibility.
+- **HTTP/OpenAPI:** typed models match JSON, constraints, omission/null behavior, status codes, error media type, headers, and security. Generated OpenAPI is the contract evidence.
+- **Observability:** traces retain request context; metric attributes are bounded; exporter shutdown is called; logs are actionable and secret-free. Separate API and k6 service identities.
+- **Resources:** bound worker batches and RPC/database calls; close clients and pools; test graceful shutdown and backpressure.
+- **Dependencies/configuration:** use supported framework facilities and typed validated configuration. Add a knob only when operations have a real reason to set it.
+- **Tests/docs:** test externally visible behavior and edge cases; keep API docs, SQL migrations, README, k6 scenarios, dashboards, Compose, Helm, and CI aligned.
+
+## Project standards
+
+These rules define this service's contract and operational expectations. Runtime behavior, generated OpenAPI, SQL migrations, and observed responses are evidence of implementation. Framework internals need not be byte-identical to another service.
+
+### Cross-cutting checks
+
+- Initial scope is one configured EVM chain and native-asset transfers. The API creates intents and observes wallet-signed transactions. It does not custody funds, sign, or broadcast.
+- Use Fiber v3 for HTTP, Huma for typed operations and generated OpenAPI, GORM for PostgreSQL, and go-ethereum `ethclient` for read-only RPC.
+- Use explicit SQL migrations. Do not run GORM AutoMigrate, database reset, fixture seeding, or destructive cleanup against payment data.
+- Treat `GOALS.md` as acceptance criteria and `PLANS.md` as current progress. Reconcile status against the tree; historical notes do not override code or the user request.
+- Preserve `.env`, local data, `results/`, LGTM state, and unrelated changes. Do not commit/publish unless requested.
+
+### Architecture and naming
+
+- Keep the runtime path layered: Fiber/Huma controller → payment service → focused PostgreSQL repository and EVM adapter. The background worker invokes the same service/reconciliation rules instead of reimplementing them.
+- Keep startup and dependency wiring in `cmd/payment-api`. Keep configuration parsing in `internal/config`, persistence models in `internal/entity`, and OpenTelemetry setup in `internal/telemetry`.
+- Propagate request and worker contexts to GORM and RPC. Derive bounded timeouts at I/O boundaries; do not use a Fiber context after its request lifecycle.
+- Use focused interfaces only at boundaries needing substitution, testing, or multiple real implementations. Do not introduce interfaces solely to relocate documentation or add indirection.
+
+### HTTP and JSON
+
+- Use camelCase for application JSON fields. Keep `amountWei` and other large integers as decimal strings so JavaScript clients and Go code do not lose precision.
+- Use `Idempotency-Key` for payment intent creation. Document limits and collision behavior. Return the original resource for a matching replay; reject a replay whose input differs.
+- Return `201 Created` for a newly created payment intent and its matching idempotent replay, and `200 OK` for transaction attachment and status reads. Set a `Location` header for intent creation if it points to the canonical `GET` resource.
+- Malformed JSON, malformed identifiers, and malformed header syntax return 400. Well-formed values that fail domain validation return 422. Unknown payment IDs return 404. State/idempotency conflicts return 409. Missing/invalid credentials return 401.
+- Do not silently accept a floating-point amount, normalize a transaction hash into an unrelated identifier, or return success before persistence has committed.
+- Do not add a custom general body-size limit only to mirror a different runtime. Add and test a limit if a concrete request type needs it.
+
+### OpenAPI
+
+- Generate OpenAPI from Huma operations. Treat the generated document and actual HTTP responses as the API contract; do not maintain a stale parallel YAML contract.
+- Group operations with clear tags. Give each operation a stable, unique, descriptive `operationId` and a short action-oriented summary. Use descriptions for client-visible lifecycle, idempotency, unit, auth, and confirmation behavior without repeating the summary.
+- Name request and response schemas for their roles. Document JSON names, types/formats, requiredness, nullability, numeric-string precision, constraints, examples, security, and status-specific responses accurately.
+- Reuse shared Problem Details schemas/responses where useful. Document `application/problem+json`, `code`, `timestamp`, field violations, and relevant response headers. Keep operation-specific errors accurate and avoid claiming an intermediary always returns the application's error format.
+- Where Huma's generated contract supports a shared `default` Problem Details response, define it centrally for operations, preserve explicit status-specific responses, and place `default` last. If Huma cannot express that form, use its supported shared-response mechanism and verify the generated OpenAPI. A `default` response describes undocumented application statuses; it does not guarantee that a proxy or other intermediary returns Problem Details.
+- Do not require byte-identical schema details from different framework representations; require accurate observable behavior and a stable client contract.
+
+### Validation and errors
+
+- Use typed Huma request models and validation metadata for structural checks; keep cross-field and chain-aware rules in the service/adapter that owns them.
+- Validate Ethereum address and transaction hash syntax before RPC calls. Verify transaction facts from the chain instead of trusting request fields.
+- Use RFC 9457 `application/problem+json`: `type` (`about:blank` for HTTP status problems), `title`, `status`, occurrence-specific `detail`, stable UPPER_SNAKE_CASE `code`, and UTC `timestamp` extension.
+- Field violations use `field`, stable `code` (`REQUIRED`, `EMPTY`, or `INVALID_VALUE`), and `message`. Do not return stack traces, database/provider payloads, credential values, or rejected signed/key material.
+- Preserve underlying causes in logs with structured context while keeping client messages safe. Map expected domain errors to documented HTTP statuses; unexpected dependency failures remain server-side errors with request-correlated telemetry.
+
+### Localization
+
+- Keep English and Turkish messages in the existing catalogs, resolve `Accept-Language` with English fallback, and keep generic HTTP messages shared while payment-field messages remain domain-specific.
+- When changing locale handling, verify missing, unsupported, regional, and weighted language headers. Update both catalogs and the API examples for new client-visible messages; do not expose internal message keys.
+
+### Authentication and authorization
+
+- All `/v1` operations require the configured service API key in `X-API-Key`; compare secrets without data-dependent early byte comparison, validate startup configuration, and never log the key.
+- This bootstrap key is a shared service credential, not merchant/user identity or production-grade per-account authorization. Do not treat it as proof that a payer owns a wallet. Keep this limitation explicit until an account/merchant auth contract is selected.
+- Payment access must be scoped to the authenticated merchant/user when the API gains identities. Random UUIDs alone are not authorization. Never weaken ownership checks to simplify load tests.
+- Do not add JWT, passwords, refresh tokens, or role models solely because another project uses them.
+
+### Persistence and payment state
+
+- Persist amount as PostgreSQL `NUMERIC(78,0)` and expose decimal string values. Preserve exactness through validation, GORM, JSON, and k6 checks.
+- Add unique constraints for idempotency key and transaction hash. Application prechecks improve messages but do not replace database constraints or race handling.
+- Review GORM conditions and updates for zero-value fields. Struct-based conditions omit zero values by default; when scoping a payment operation by an owner or merchant ID, use an explicit predicate or selected fields so a zero-valued identifier cannot silently remove the required scope.
+- Keep payment states explicit: `pending`, `submitted`, `confirmed`, `failed`, and `reorged`. Validate transitions at the owning service/repository boundary.
+- Append status events with each committed state transition in the same database transaction. Do not update or delete historical payment events.
+- Store configured chain ID, addresses, amount, transaction hash, receipt block hash, and UTC timestamps. Do not store private key material, seed phrases, or cardholder data.
+- Keep user-facing state distinct from internal retry/RPC state. `submitted` means an observed transaction was accepted for tracking; it is not a settled or confirmed payment.
+- Keep reconciliation reads bounded and indexed. Do not lock a row across network I/O. Make state writes conditional/transactional so concurrent workers cannot regress newer state.
+
+### Timestamps and audit history
+
+- Expose API timestamps as UTC RFC 3339 `date-time` values and persist them as PostgreSQL `TIMESTAMPTZ`. Preserve useful precision; do not truncate timestamps just to make representations look identical.
+- Keep payment `createdAt` and `updatedAt` semantics consistent across the API, entity, and schema. Record each payment status transition with its reason and creation time in `payment_events` in the same transaction as the state change.
+- Treat `payment_events` as append-only audit history. Do not update or delete prior events; add actor fields only when the service has an authenticated actor identity and a defined system-actor policy.
+
+### EVM verification and reconciliation
+
+- At startup verify the RPC-reported chain ID matches configuration; readiness must report RPC unavailability with a bounded probe.
+- Before attaching a transaction, verify its chain ID, recovered sender, destination, exact native value, and empty calldata. Do not accept a contract call as a native transfer.
+- A successful receipt is not confirmed until its block depth meets configured confirmations. A failed receipt becomes `failed`; an unmined transaction remains `submitted`.
+- Distinguish `ethereum.NotFound` from transport/provider errors. A transient RPC error must not turn a payment into failed or reorged.
+- Persist the receipt block hash. Detect disappearance or changed block identity after confirmation and record a reorg before reconciling the replacement canonical state.
+- Treat confirmation depth as a chain/environment policy, not universal finality. Keep it explicit in configuration and benchmark metadata.
+- Do not support token transfers until contract address, event matching, token decimals, transfer semantics, and receipt verification are specified and tested.
+
+### Observability
+
+- Export application traces, metrics, and logs over OTLP to the configured Collector. Use consistent service name/environment/version attributes and initialize/shutdown providers explicitly.
+- Preserve W3C trace context across the HTTP and service path. Add spans for database/RPC operations where instrumentation does not already provide them; do not create duplicate spans or duplicate request metrics.
+- Keep metric labels bounded. Do not label metrics with payment IDs, wallet addresses, transaction hashes, idempotency keys, raw URL paths, or provider error text.
+- Keep API telemetry separate from k6 generator telemetry by service identity. Use the same k6 export setting for compared runs and record whether it is enabled.
+- Liveness reports process health without checking dependencies. Readiness performs bounded PostgreSQL/RPC checks and returns unavailable when the service cannot accept payment work.
+- Logs must support diagnosis without exposing API keys, RPC credentials, or private data. Ensure shutdown flushes exporters within a bounded deadline.
+
+### Tests and benchmark verification
+
+- Cover idempotency replay/mismatch/races, exact amount boundaries, malformed addresses/hash, chain mismatch, sender/recipient/value mismatch, transaction calldata, failed receipts, confirmations, RPC failure, and receipt reorgs.
+- Use disposable PostgreSQL and a local development EVM for writes. Never use a real customer wallet or production chain for tests.
+- Keep readiness/startup checks outside measured k6 journeys. Use the same payment workload, database fixture, chain fixture, RPC behavior, resource limits, and telemetry settings between repetitions.
+- Use a controlled local EVM for repeatable API-throughput measurements. Report public/test-network confirmation latency separately and identify the network/provider.
+- Use open arrival-rate scenarios, explicit thresholds, stable route names/tags, bounded VU allocation, and result metadata. Inspect generator CPU/memory and dropped iterations before blaming the service.
+- Preserve raw result files and environment metadata. Do not replace retained results or run k6 unless requested.
+
+### Configuration, CI, and deployment
+
+- Validate required environment values and positive ranges at startup. Do not make every literal configurable; expose a setting only when operators need to change it.
+- Do not put secrets in Compose values, Helm defaults, CI logs, README examples, or checked-in results. Use environment secrets/Secret resources and document required values.
+- CI should run Go tests with coverage, `go vet`, pinned lint, Sonar quality gate, Linux multi-architecture builds, image smoke checks, and Helm lint/render. Do not make deployment publication implicit unless explicitly configured.
+- Compose is optional for local orchestration; PostgreSQL, EVM, and LGTM may run as independently managed local services. Keep persistent volumes and health checks explicit.
+- Helm defaults should be safe and minimal: probes, resources, security context, service account, non-root image, config/Secret references, and optional k6 Job. Chart validation should render feature combinations without contacting real services.
+
+## Review output
+
+- Put confirmed payment correctness, security, and data-integrity findings first. Include file and line, evidence, impact, and the smallest useful action.
+- Separate confirmed defects from optional maintainability suggestions. Omit generic style nits that do not improve this service.
+- State which checks actually ran and any material limits, including whether PostgreSQL/EVM were disposable and whether a benchmark ran.
+
+## References
+
+- [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments) for Go naming, errors, and simplicity.
+- [Go module layout](https://go.dev/doc/modules/layout) for repository organization.
+- [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457) and [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) for HTTP errors and timestamps.
+- [Ethereum transactions](https://ethereum.org/developers/docs/transactions/) and [Ethereum proof-of-stake finality](https://ethereum.org/developers/docs/consensus-mechanisms/pos/gasper/) for chain behavior.
+- [OWASP Transaction Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html) for presenting and authorizing transaction details.
+- [PostgreSQL constraints](https://www.postgresql.org/docs/current/ddl-constraints.html) for database-enforced integrity.

@@ -1,0 +1,99 @@
+{{- if .Values.k6.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "payment-api.fullname" . }}-k6-script
+  labels:
+    {{- include "payment-api.labels" . | nindent 4 }}
+    app.kubernetes.io/component: load-generator
+data:
+  {{ .Values.k6.scriptKey }}: |-
+    {{- .Files.Get "files/payment-intent.js" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "payment-api.fullname" . | trunc 48 | trimSuffix "-" }}-k6-{{ .Release.Revision }}
+  labels:
+    {{- include "payment-api.labels" . | nindent 4 }}
+    app.kubernetes.io/component: load-generator
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "payment-api.name" . }}-k6
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 12345
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-api
+          image: busybox:1.37.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - >-
+              for i in $(seq 1 150); do
+                wget -q -O /dev/null "http://{{ include "payment-api.fullname" . }}:{{ .Values.service.port }}{{ .Values.probes.readinessPath }}" && exit 0;
+                sleep 2;
+              done; exit 1
+      containers:
+        - name: k6
+          image: "{{ .Values.k6.image.repository }}:{{ .Values.k6.image.tag }}"
+          imagePullPolicy: {{ .Values.k6.image.pullPolicy }}
+          args: ["run", "--out", "opentelemetry", "/scripts/{{ .Values.k6.scriptKey }}"]
+          env:
+            - name: BASE_URL
+              value: {{ printf "http://%s:%v" (include "payment-api.fullname" .) .Values.service.port | quote }}
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: {{ .Values.k6.apiKeySecretKey | quote }}
+            - name: JOURNEYS_PER_SEC
+              value: {{ .Values.k6.journeysPerSecond | quote }}
+            - name: HOLD_SECONDS
+              value: {{ .Values.k6.holdSeconds | quote }}
+            - name: RUN_ID
+              value: {{ .Values.k6.runId | quote }}
+            - name: RESULTS_DIR
+              value: {{ printf "/results/%s" .Values.k6.runId | quote }}
+            - name: K6_OTEL_SERVICE_NAME
+              value: k6-payment-intent
+            - name: K6_OTEL_METRIC_PREFIX
+              value: k6_
+            - name: K6_OTEL_EXPORTER_PROTOCOL
+              value: http/protobuf
+            - name: K6_OTEL_HTTP_EXPORTER_ENDPOINT
+              value: {{ .Values.telemetry.k6Endpoint | quote }}
+            - name: K6_OTEL_HTTP_EXPORTER_INSECURE
+              value: "true"
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: results
+              mountPath: /results
+          {{- with .Values.k6.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ include "payment-api.fullname" . }}-k6-script
+        - name: results
+          {{- if .Values.k6.existingResultsPVC }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.k6.existingResultsPVC | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}
