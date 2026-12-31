@@ -29,6 +29,7 @@ Do not infer improvement from fewer lines, fewer conditionals, or newer syntax. 
 - Use the Go version and pinned dependencies declared in `go.mod` and CI. Do not upgrade versions, enable preview behavior, or add packages solely to modernize syntax.
 - Use `gofmt`, focused tests, `go vet`, and the configured golangci-lint analyzers as review aids. Inspect each suggestion for behavior, error propagation, cancellation, allocation, and concurrency effects.
 - Prefer standard-library helpers, typed errors, and clear control flow where they preserve observable behavior. Keep Go package names lowercase and identifiers MixedCaps with standard initialisms (`ID`, `URL`, `HTTP`, `RPC`, `API`).
+- For simple invariant counts, consider `for range count` or `for i := range count` when supported by the configured Go version. Check bounds, evaluation timing, integer types, mutation, scope, and closure behavior before changing a loop; `range` evaluates its bound once.
 - Measure performance against an identified payment workload with fixed inputs, fixtures, versions, resources, and telemetry settings. Report throughput and latency with generator and database saturation evidence.
 
 ### Naming and source files
@@ -49,7 +50,7 @@ Do not infer improvement from fewer lines, fewer conditionals, or newer syntax. 
 - **KISS:** use explicit state transitions, clear domain errors, and small SQL operations. Avoid clever encoding, generic orchestration frameworks, and hidden model hooks.
 - **YAGNI:** implement the configured chain/native asset and current payment lifecycle. Do not add token standards, custody, key management, multi-chain plugin registries, caches, queues, or distributed locking without a concrete requirement.
 
-## Review checklist
+### Review checklist
 
 - **Correctness:** ordinary, duplicate, invalid, concurrent, pending, failed, confirmed, unavailable-RPC, and reorg paths have explicit outcomes. Check status transitions and errors end to end.
 - **Amount integrity:** accept only positive canonical base-10 integer strings within `NUMERIC(78,0)`; never convert through `float32` or `float64`.
@@ -60,6 +61,7 @@ Do not infer improvement from fewer lines, fewer conditionals, or newer syntax. 
 - **HTTP/OpenAPI:** typed models match JSON, constraints, omission/null behavior, status codes, error media type, headers, and security. Generated OpenAPI is the contract evidence.
 - **Observability:** traces retain request context; metric attributes are bounded; exporter shutdown is called; logs are actionable and secret-free. Separate API and k6 service identities.
 - **Resources:** bound worker batches and RPC/database calls; close clients and pools; test graceful shutdown and backpressure.
+- **Performance:** look for N+1 queries, redundant database or RPC round trips, unbounded reads, repeated transformations, and unnecessary serialization. Verify performance claims with an authorized measurement.
 - **Dependencies/configuration:** use supported framework facilities and typed validated configuration. Add a knob only when operations have a real reason to set it.
 - **Tests/docs:** test externally visible behavior and edge cases; keep API docs, SQL migrations, README, k6 scenarios, dashboards, Compose, Helm, and CI aligned.
 

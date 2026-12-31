@@ -87,7 +87,7 @@ services:
       lgtm:
         condition: service_started
     healthcheck:
-      test: ["CMD", "/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      test: ["CMD", "/healthcheck", "http://127.0.0.1:8080/readyz"]
       interval: 10s
       timeout: 3s
       retries: 6

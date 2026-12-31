@@ -23,6 +23,11 @@ if (!/^[1-9]\d{0,77}$/.test(AMOUNT_WEI)) throw new Error('AMOUNT_WEI must be a p
 
 const journeySuccess = new Rate('journey_success');
 const journeyDuration = new Trend('journey_duration', true);
+const operationMetrics = {
+  create: operationMetric('request_01_create_intent'),
+  replay: operationMetric('request_02_idempotent_replay'),
+  read: operationMetric('request_03_read_intent'),
+};
 
 export const options = {
   scenarios: {
@@ -69,6 +74,7 @@ export function paymentJourney() {
       'intent is pending': () => createdBody?.status === 'pending',
       'amount is returned unchanged': () => createdBody?.amountWei === AMOUNT_WEI,
     });
+    recordOperation(operationMetrics.create, created, createOK);
     if (!createOK) return;
 
     const replay = http.post(`${BASE_URL}/v1/payments`, body, { ...params, tags: { ...params.tags, name: 'POST /v1/payments idempotent replay' } });
@@ -77,6 +83,7 @@ export function paymentJourney() {
       'idempotent replay returns success': (response) => response.status === 201,
       'idempotent replay returns same payment': () => replayBody?.id === paymentID,
     });
+    recordOperation(operationMetrics.replay, replay, replayOK);
     if (!replayOK) return;
 
     const read = http.get(`${BASE_URL}/v1/payments/${paymentID}`, {
@@ -90,6 +97,7 @@ export function paymentJourney() {
       'payment ID matches': () => readBody?.id === paymentID,
       'payment remains pending before chain submission': () => readBody?.status === 'pending',
     });
+    recordOperation(operationMetrics.read, read, succeeded);
   } finally {
     journeySuccess.add(succeeded, { phase: RUN_PHASE });
     journeyDuration.add(Date.now() - started, { phase: RUN_PHASE });
@@ -122,4 +130,13 @@ function positiveInteger(name, fallback) {
   const value = raw === undefined || raw === '' ? fallback : Number(raw);
   if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
   return value;
+}
+
+function operationMetric(name) {
+  return { duration: new Trend(`${name}_duration`, true), success: new Rate(`${name}_success`) };
+}
+
+function recordOperation(metric, response, success) {
+  metric.duration.add(response.timings.duration, { phase: RUN_PHASE });
+  metric.success.add(success, { phase: RUN_PHASE });
 }
