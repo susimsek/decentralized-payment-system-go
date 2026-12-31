@@ -102,6 +102,12 @@ These rules define this service's contract and operational expectations. Runtime
 - Where Huma's generated contract supports a shared `default` Problem Details response, define it centrally for operations, preserve explicit status-specific responses, and place `default` last. If Huma cannot express that form, use its supported shared-response mechanism and verify the generated OpenAPI. A `default` response describes undocumented application statuses; it does not guarantee that a proxy or other intermediary returns Problem Details.
 - Do not require byte-identical schema details from different framework representations; require accurate observable behavior and a stable client contract.
 
+### Timestamps and auditing
+
+- Expose API timestamps as UTC RFC 3339 `date-time` values and persist them as PostgreSQL `TIMESTAMPTZ`. Preserve useful precision; do not truncate timestamps just to make representations look identical.
+- Keep payment `createdAt` and `updatedAt` semantics consistent across the API, entity, and schema. Record each payment status transition with its reason and creation time in `payment_events` in the same transaction as the state change.
+- Treat `payment_events` as append-only audit history. Do not update or delete prior events; add actor fields only when the service has an authenticated actor identity and a defined system-actor policy.
+
 ### Validation and errors
 
 - Use typed Huma request models and validation metadata for structural checks; keep cross-field and chain-aware rules in the service/adapter that owns them.
@@ -122,7 +128,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Payment access must be scoped to the authenticated merchant/user when the API gains identities. Random UUIDs alone are not authorization. Never weaken ownership checks to simplify load tests.
 - Do not add JWT, passwords, refresh tokens, or role models solely because another project uses them.
 
-### Persistence and payment state
+### Persistence and data integrity
 
 - Persist amount as PostgreSQL `NUMERIC(78,0)` and expose decimal string values. Preserve exactness through validation, GORM, JSON, and k6 checks.
 - Add unique constraints for idempotency key and transaction hash. Application prechecks improve messages but do not replace database constraints or race handling.
@@ -132,12 +138,6 @@ These rules define this service's contract and operational expectations. Runtime
 - Store configured chain ID, addresses, amount, transaction hash, receipt block hash, and UTC timestamps. Do not store private key material, seed phrases, or cardholder data.
 - Keep user-facing state distinct from internal retry/RPC state. `submitted` means an observed transaction was accepted for tracking; it is not a settled or confirmed payment.
 - Keep reconciliation reads bounded and indexed. Do not lock a row across network I/O. Make state writes conditional/transactional so concurrent workers cannot regress newer state.
-
-### Timestamps and audit history
-
-- Expose API timestamps as UTC RFC 3339 `date-time` values and persist them as PostgreSQL `TIMESTAMPTZ`. Preserve useful precision; do not truncate timestamps just to make representations look identical.
-- Keep payment `createdAt` and `updatedAt` semantics consistent across the API, entity, and schema. Record each payment status transition with its reason and creation time in `payment_events` in the same transaction as the state change.
-- Treat `payment_events` as append-only audit history. Do not update or delete prior events; add actor fields only when the service has an authenticated actor identity and a defined system-actor policy.
 
 ### EVM verification and reconciliation
 
@@ -158,7 +158,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Liveness reports process health without checking dependencies. Readiness performs bounded PostgreSQL/RPC checks and returns unavailable when the service cannot accept payment work.
 - Logs must support diagnosis without exposing API keys, RPC credentials, or private data. Ensure shutdown flushes exporters within a bounded deadline.
 
-### Tests and benchmark verification
+### Verification and testing
 
 - Cover idempotency replay/mismatch/races, exact amount boundaries, malformed addresses/hash, chain mismatch, sender/recipient/value mismatch, transaction calldata, failed receipts, confirmations, RPC failure, and receipt reorgs.
 - Keep automated tests at the unit level with in-memory fakes and mocks. Do not add integration tests or connect tests to PostgreSQL/EVM services. Never use a real customer wallet or production chain.

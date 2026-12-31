@@ -6,7 +6,11 @@ The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL 
 
 SonarCloud analysis of commit `bc05c2b` reports 91% coverage, zero bugs, vulnerabilities, code smells, and security hotspots, and a passing quality gate. The same commit passed CI, including amd64 and arm64 image builds and Docker Hub publication. Later commits require their own CI and analysis results. No public-network transaction or load benchmark has been run.
 
-## Product and API
+## Next steps
+
+Completed items are retained alongside the remaining work for context.
+
+### Product and API
 
 - [x] Create the standalone Go module and `cmd` / `internal` package layout.
 - [x] Add `AGENTS.md`, `GOALS.md`, and a project-local payment-specific Code Quality skill.
@@ -21,7 +25,7 @@ SonarCloud analysis of commit `bc05c2b` reports 91% coverage, zero bugs, vulnera
 - [x] Cover application code to at least 90% with in-memory fakes and mocks, including `cmd/payment-api/main.go`; exclude only the k6 workload script from Sonar coverage; do not add integration tests.
 - [ ] Verify generated OpenAPI responses and all route/status/media-type behavior against a running service.
 
-## Quality and operations
+### Quality and operations
 
 - [x] Add formatting, Go tests with coverage, `go vet`, pinned golangci-lint, and SonarCloud quality-gate workflow configuration.
 - [x] Provision the SonarCloud project and verify its first quality-gate result.
@@ -37,10 +41,17 @@ SonarCloud analysis of commit `bc05c2b` reports 91% coverage, zero bugs, vulnera
 - [x] Validate Helm lint and rendered default/k6/ingress/HPA configurations.
 - [ ] Verify the chart on a disposable Kubernetes cluster and configure persistent k6 result storage if needed.
 
-## Benchmark and release
+### Benchmark and release
 
 - [x] Add a payment-intent k6 journey with idempotency replay, status read, thresholds, warm-up/measurement phases, metadata, and a sweep runner.
 - [x] Keep the current k6 journey explicitly separate from transaction submission and chain finality.
 - [ ] Add a local-EVM transaction-attachment workload with a safe pool of unique matching transaction fixtures.
 - [ ] Run a requested benchmark and publish results only with complete environment, workload, resource, and fixture metadata.
 - [x] Confirm Docker Hub credentials and publish the multi-architecture image through CI.
+
+## Constraints
+
+- Preserve `.env`, local payment data, results, and observability data. Do not reset or seed a database containing user payment data.
+- Keep automated tests at the unit level with fakes and mocks; do not start PostgreSQL or EVM services for tests.
+- Run k6 only when requested and record the workload, chain fixture, and environment.
+- Keep the service non-custodial: it must not store private keys, sign, or broadcast transactions.

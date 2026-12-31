@@ -24,7 +24,7 @@ The wallet broadcasts directly to the EVM network; the API verifies and tracks p
 
 1. [Requirements](#requirements)
 2. [Project scope](#project-scope)
-3. [Run locally](#run-locally)
+3. [Run Locally](#run-locally)
 4. [Payment flow](#payment-flow)
 5. [Workload and interpretation](#workload-and-interpretation)
 6. [Application standards](#application-standards)
@@ -52,7 +52,7 @@ The first version supports one configured EVM network and native-asset transfers
 
 Token contracts, server-side signing/broadcast, swaps, bridges, fiat settlement, and card processing are outside the initial scope. See [GOALS.md](GOALS.md) and [PLANS.md](PLANS.md) for implementation status.
 
-## Run locally
+## Run Locally
 
 Normal local development uses installed PostgreSQL and an EVM JSON-RPC endpoint. Docker is optional.
 

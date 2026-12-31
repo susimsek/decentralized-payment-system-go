@@ -32,7 +32,7 @@ The project also provides a repeatable performance and operations environment fo
 - Application and k6 telemetry use OTLP with bounded labels. Readiness checks required dependencies; liveness does not depend on them.
 - k6 results include offered arrival rate, completed journeys, request and journey latency percentiles, errors, dropped iterations, service/database/generator limits, chain fixture, and run metadata.
 
-## Quality and measurement rule
+## Measurement rule
 
 Correctness, data integrity, and safe key handling take priority over throughput. Performance comparisons must use the same application version, database fixture, chain fixture, confirmation policy, workload, resource limits, and telemetry settings across repetitions. Keep local EVM API throughput separate from public-network submission and confirmation latency. A load generator or database bottleneck must be identified before attributing a limit to the API.
 
@@ -45,3 +45,7 @@ Run focused checks as code changes. Run a benchmark only when requested; a build
 - ERC-20 payments, swaps, fiat/card processing, chargebacks, or payment-card data storage.
 - Claiming financial, legal, or regulatory certification.
 - Treating a public RPC provider's latency, uptime, or finality as a stable benchmark input.
+
+## Status
+
+The current implementation, verification results, and remaining work are tracked in [PLANS.md](PLANS.md). Benchmark results are published only when a measured run has been requested and documented.
