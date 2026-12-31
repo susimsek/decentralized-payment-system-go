@@ -17,16 +17,17 @@ const (
 type Payment struct {
 	ID uuid.UUID `gorm:"type:uuid;primaryKey"`
 	// IdempotencyKey is an internal per-creation token; client keys live in idempotency_keys.
-	IdempotencyKey   string    `gorm:"size:128;not null;uniqueIndex"`
-	ChainID          uint64    `gorm:"not null;index"`
-	PayerAddress     string    `gorm:"size:42;not null;index"`
-	RecipientAddress string    `gorm:"size:42;not null"`
-	AmountWei        string    `gorm:"type:numeric(78,0);not null"`
-	Status           string    `gorm:"size:16;not null;index"`
-	TransactionHash  *string   `gorm:"size:66;uniqueIndex"`
-	ReceiptBlockHash *string   `gorm:"size:66"`
-	CreatedAt        time.Time `gorm:"not null"`
-	UpdatedAt        time.Time `gorm:"not null"`
+	IdempotencyKey        string    `gorm:"size:128;not null;uniqueIndex"`
+	ChainID               uint64    `gorm:"not null;index"`
+	PayerAddress          string    `gorm:"size:42;not null;index"`
+	RecipientAddress      string    `gorm:"size:42;not null"`
+	AmountWei             string    `gorm:"type:numeric(78,0);not null"`
+	Status                string    `gorm:"size:16;not null;index"`
+	TransactionHash       *string   `gorm:"size:66;uniqueIndex"`
+	ReceiptBlockHash      *string   `gorm:"size:66"`
+	ReconciliationVersion int64     `gorm:"not null;default:0"`
+	CreatedAt             time.Time `gorm:"not null"`
+	UpdatedAt             time.Time `gorm:"not null"`
 }
 
 type PaymentEvent struct {

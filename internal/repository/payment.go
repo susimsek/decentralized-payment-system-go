@@ -123,24 +123,41 @@ func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity
 	return payments, err
 }
 
-func (r *Payments) SetChainState(ctx context.Context, id uuid.UUID, status, blockHash, reason string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, status, blockHash, reason string) (bool, error) {
+	applied := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, expected.ID).Error; err != nil {
 			return err
 		}
+		if !sameReconciliationSnapshot(payment, expected) {
+			return nil
+		}
+		updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP")}
 		if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {
-			return tx.Model(&payment).Update("updated_at", gorm.Expr("CURRENT_TIMESTAMP")).Error
+			if err := tx.Model(&payment).Updates(updates).Error; err != nil {
+				return err
+			}
+			applied = true
+			return nil
 		}
-		if err := tx.Model(&payment).Updates(map[string]any{
-			"status": status, "receipt_block_hash": nullable(blockHash),
-		}).Error; err != nil {
+		updates["status"] = status
+		updates["receipt_block_hash"] = nullable(blockHash)
+		if err := tx.Model(&payment).Updates(updates).Error; err != nil {
 			return err
 		}
-		return tx.Create(&entity.PaymentEvent{
-			PaymentID: id, FromStatus: payment.Status, ToStatus: status, Reason: reason,
-		}).Error
+		if err := tx.Create(&entity.PaymentEvent{PaymentID: expected.ID, FromStatus: payment.Status, ToStatus: status, Reason: reason}).Error; err != nil {
+			return err
+		}
+		applied = true
+		return nil
 	})
+	return applied && err == nil, err
+}
+
+func sameReconciliationSnapshot(current, expected entity.Payment) bool {
+	return current.ReconciliationVersion == expected.ReconciliationVersion && current.Status == expected.Status &&
+		value(current.ReceiptBlockHash) == value(expected.ReceiptBlockHash) && value(current.TransactionHash) == value(expected.TransactionHash)
 }
 
 func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }

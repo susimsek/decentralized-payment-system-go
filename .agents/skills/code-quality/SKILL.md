@@ -139,7 +139,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Append status events with each committed state transition in the same database transaction. Do not update or delete historical payment events.
 - Store configured chain ID, addresses, amount, transaction hash, receipt block hash, and UTC timestamps. Do not store private key material, seed phrases, or cardholder data.
 - Keep user-facing state distinct from internal retry/RPC state. `submitted` means an observed transaction was accepted for tracking; it is not a settled or confirmed payment.
-- Keep reconciliation reads bounded and indexed. Do not lock a row across network I/O. Make state writes conditional/transactional so concurrent workers cannot regress newer state.
+- Keep reconciliation reads bounded and indexed. Do not lock a row across network I/O. Check the snapshot and reconciliation version under the row lock before updating, advance the version on every applied check, and commit transitions and events together so stale worker results cannot overwrite newer state.
 
 ### EVM verification and reconciliation
 

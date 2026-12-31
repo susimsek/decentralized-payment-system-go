@@ -34,8 +34,8 @@ func (s *workerStore) ReconciliationBatch(context.Context, int) ([]entity.Paymen
 	}
 	return nil, s.err
 }
-func (s *workerStore) SetChainState(context.Context, uuid.UUID, string, string, string) error {
-	return nil
+func (s *workerStore) SetChainState(context.Context, entity.Payment, string, string, string) (bool, error) {
+	return true, nil
 }
 
 type workerChain struct{}

@@ -135,21 +135,25 @@ func (s *paymentStore) ReconciliationBatch(context.Context, int) ([]entity.Payme
 	return payments, nil
 }
 
-func (s *paymentStore) SetChainState(_ context.Context, id uuid.UUID, status, blockHash, _ string) error {
+func (s *paymentStore) SetChainState(_ context.Context, expected entity.Payment, status, blockHash, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.setErr != nil {
-		return s.setErr
+		return false, s.setErr
 	}
-	payment := s.payments[id]
+	payment := s.payments[expected.ID]
+	if payment.ReconciliationVersion != expected.ReconciliationVersion || payment.Status != expected.Status || repositoryValue(payment.ReceiptBlockHash) != repositoryValue(expected.ReceiptBlockHash) || repositoryValue(payment.TransactionHash) != repositoryValue(expected.TransactionHash) {
+		return false, nil
+	}
 	payment.Status = status
+	payment.ReconciliationVersion++
 	if blockHash == "" {
 		payment.ReceiptBlockHash = nil
 	} else {
 		payment.ReceiptBlockHash = &blockHash
 	}
-	s.payments[id] = payment
-	return nil
+	s.payments[expected.ID] = payment
+	return true, nil
 }
 
 func (s *paymentStore) count() int {
@@ -174,6 +178,58 @@ func (c *chainClient) VerifyTransfer(context.Context, string, string, string, st
 
 func (c *chainClient) Reconcile(context.Context, string, uint64) (string, string, string, error) {
 	return c.status, c.blockHash, c.reason, c.reconcileErr
+}
+
+type delayedChain struct {
+	started chan struct{}
+	resume  chan struct{}
+	status  string
+	block   string
+	err     error
+}
+
+func (*delayedChain) VerifyTransfer(context.Context, string, string, string, string) error {
+	return nil
+}
+
+func (c *delayedChain) Reconcile(context.Context, string, uint64) (string, string, string, error) {
+	close(c.started)
+	<-c.resume
+	return c.status, c.block, "old observation", c.err
+}
+
+func TestReconcileDiscardsLateWorkerResults(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		startState string
+		lateErr    error
+		lateStatus string
+	}{
+		{"late unconfirmed result", entity.PaymentSubmitted, nil, entity.PaymentSubmitted},
+		{"late missing receipt", entity.PaymentConfirmed, chain.ErrReceiptNotFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newPaymentStore()
+			id, hash, block := uuid.New(), "transaction", "block"
+			store.payments[id] = entity.Payment{ID: id, Status: tc.startState, TransactionHash: &hash, ReceiptBlockHash: &block}
+			slow := &delayedChain{started: make(chan struct{}), resume: make(chan struct{}), status: tc.lateStatus, block: block, err: tc.lateErr}
+			lateResult := make(chan error, 1)
+			go func() { lateResult <- NewPayments(store, slow, 31337, 2).Reconcile(context.Background()) }()
+			<-slow.started
+			fast := NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: block}, 31337, 2)
+			if err := fast.Reconcile(context.Background()); err != nil {
+				t.Fatalf("newer reconciliation: %v", err)
+			}
+			close(slow.resume)
+			if err := <-lateResult; err != nil {
+				t.Fatalf("late reconciliation: %v", err)
+			}
+			got, err := store.Get(context.Background(), id)
+			if err != nil || got.Status != entity.PaymentConfirmed || got.ReconciliationVersion != 1 {
+				t.Fatalf("payment after late result = %#v, error = %v", got, err)
+			}
+		})
+	}
 }
 
 func TestCreateIsIdempotentAndRejectsChangedInput(t *testing.T) {

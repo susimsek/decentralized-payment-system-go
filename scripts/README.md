@@ -11,7 +11,7 @@
 
 ## Apply the schema and run the API
 
-Migrations are explicit. `migrate.sh` applies both SQL files once to an empty project database. On an existing database that already has `001_create_payments.sql`, apply `002_idempotency.sql` once with `psql`; the scripts do not drop, reset, or seed payment data.
+Migrations are explicit. `migrate.sh` applies both SQL files once to an empty project database. Existing databases are not updated automatically when the initial scripts change; the current application requires a database initialized with the current scripts. The scripts do not drop, reset, or seed payment data.
 
 ```sh
 set -a

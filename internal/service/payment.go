@@ -40,7 +40,7 @@ type PaymentStore interface {
 	ByIdempotencyKey(context.Context, string) (entity.Payment, error)
 	AttachTransaction(context.Context, uuid.UUID, string) error
 	ReconciliationBatch(context.Context, int) ([]entity.Payment, error)
-	SetChainState(context.Context, uuid.UUID, string, string, string) error
+	SetChainState(context.Context, entity.Payment, string, string, string) (bool, error)
 }
 
 type Chain interface {
@@ -235,9 +235,13 @@ func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment)
 	if s.receiptBlockChanged(payment, blockHash) {
 		return s.recordReorg(ctx, payment, "receipt_block_changed", "record receipt block change", started)
 	}
-	if err := s.store.SetChainState(ctx, payment.ID, status, blockHash, reason); err != nil {
+	applied, err := s.store.SetChainState(ctx, payment, status, blockHash, reason)
+	if err != nil {
 		telemetry.RecordReconciliation(ctx, "persistence_error", time.Since(started))
 		return diagnostic.Wrap("postgresql", "update reconciled payment state", err)
+	}
+	if !applied {
+		return nil
 	}
 	if payment.Status != status {
 		telemetry.RecordPaymentTransition(payment.Status, status)
@@ -251,14 +255,14 @@ func (s *Payments) handleReconcileError(ctx context.Context, payment entity.Paym
 		if payment.Status == entity.PaymentConfirmed || payment.Status == entity.PaymentFailed {
 			return s.recordReorg(ctx, payment, "receipt_removed", "record receipt reorg", started)
 		}
-		if err := s.store.SetChainState(ctx, payment.ID, payment.Status, repositoryValue(payment.ReceiptBlockHash), "receipt_not_found"); err != nil {
+		if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), "receipt_not_found"); err != nil {
 			telemetry.RecordReconciliation(ctx, "receipt_not_found", time.Since(started))
 			return diagnostic.Wrap("postgresql", "update reconciliation check time", err)
 		}
 		telemetry.RecordReconciliation(ctx, "receipt_not_found", time.Since(started))
 		return nil
 	}
-	if err := s.store.SetChainState(ctx, payment.ID, payment.Status, repositoryValue(payment.ReceiptBlockHash), "rpc_retry"); err != nil {
+	if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), "rpc_retry"); err != nil {
 		telemetry.RecordReconciliation(ctx, "rpc_error", time.Since(started))
 		return errors.Join(diagnostic.Wrap("evm_rpc", "reconcile chain receipt", reconcileErr), diagnostic.Wrap("postgresql", "update reconciliation check time", err))
 	}
@@ -274,9 +278,13 @@ func (s *Payments) receiptBlockChanged(payment entity.Payment, blockHash string)
 }
 
 func (s *Payments) recordReorg(ctx context.Context, payment entity.Payment, reason, errorContext string, started time.Time) error {
-	if err := s.store.SetChainState(ctx, payment.ID, entity.PaymentReorged, "", reason); err != nil {
+	applied, err := s.store.SetChainState(ctx, payment, entity.PaymentReorged, "", reason)
+	if err != nil {
 		telemetry.RecordReconciliation(ctx, "reorg_error", time.Since(started))
 		return diagnostic.Wrap("postgresql", errorContext, err)
+	}
+	if !applied {
+		return nil
 	}
 	telemetry.RecordPaymentTransition(payment.Status, entity.PaymentReorged)
 	telemetry.RecordReconciliation(ctx, "reorg", time.Since(started))

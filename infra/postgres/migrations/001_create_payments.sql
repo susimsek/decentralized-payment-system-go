@@ -8,6 +8,7 @@ CREATE TABLE payments (
     status VARCHAR(16) NOT NULL CHECK (status IN ('pending', 'submitted', 'confirmed', 'failed', 'reorged')),
     transaction_hash VARCHAR(66) UNIQUE,
     receipt_block_hash VARCHAR(66),
+    reconciliation_version BIGINT NOT NULL DEFAULT 0 CHECK (reconciliation_version >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

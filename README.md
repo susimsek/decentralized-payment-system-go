@@ -155,7 +155,7 @@ docker compose --profile app up -d
 docker compose ps
 ```
 
-The SQL files mounted into PostgreSQL's init directory run only when the named data volume is first initialized and empty. Existing volumes do not automatically apply later migrations; apply `002_idempotency.sql` explicitly to a database that already has `001_create_payments.sql`.
+The SQL files mounted into PostgreSQL's init directory run only when the named data volume is first initialized and empty. Existing databases are not updated automatically when the initial scripts change; the current application requires a database initialized with the current scripts.
 
 The API is available at `http://127.0.0.1:8080`; liveness and readiness are `/livez` and `/readyz`. To run the k6 workload, use the `load` profile; it waits for API readiness and writes result files under `./results` by default:
 
