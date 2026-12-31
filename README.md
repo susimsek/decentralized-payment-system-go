@@ -31,17 +31,20 @@ The wallet broadcasts directly to the EVM network; the API verifies and tracks p
    - [Application technologies](#application-technologies)
 7. [Observability](#observability)
 8. [Quality and CI](#quality-and-ci)
-9. [Docker Compose](#docker-compose)
+9. [Docker Compose Support](#docker-compose-support)
 10. [Helm](#helm)
 11. [Results](#results)
 
 ## Requirements
 
-- Go 1.27.5 and `psql` for running the API and applying migrations directly.
-- PostgreSQL 19 and an EVM JSON-RPC endpoint for local API use. The endpoint's chain ID must match `EVM_CHAIN_ID`.
-- k6 2.4.0 is optional for local load runs; Compose and Helm use the k6 container image.
-- Docker Engine and Docker Compose for the optional local stack.
-- Kubernetes and Helm 3 for chart deployment.
+For local development and load testing:
+
+- Go `1.27.5`, PostgreSQL `19`, and `psql` for running the API and applying migrations
+- An EVM JSON-RPC endpoint with a chain ID matching `EVM_CHAIN_ID`
+- k6 `2.4.0`, Python `3`, and `curl` _(optional, for local load testing)_
+- Grafana OTel LGTM _(optional, for local observability)_
+- Docker and Docker Compose _(optional, for container deployment)_
+- Kubernetes `1.24+`, `kubectl`, and Helm `3` _(optional, for Kubernetes deployment)_
 
 ## Project scope
 
@@ -91,6 +94,8 @@ See the [k6 workload guide](load/k6/README.md) for scenario settings and result 
 
 ## Application standards
 
+The application uses these conventions:
+
 | Area | Convention |
 |---|---|
 | API documentation | Huma-generated OpenAPI |
@@ -98,11 +103,11 @@ See the [k6 workload guide](load/k6/README.md) for scenario settings and result 
 | Database | PostgreSQL with versioned SQL migrations |
 | Persistence | GORM with database constraints for idempotency and transaction uniqueness |
 | Amounts | Positive integer strings in the native asset's smallest unit; PostgreSQL `NUMERIC(78,0)` |
-| Error handling | RFC 9457 `application/problem+json`, stable `code`, UTC `timestamp`, optional `violations` |
+| Error handling | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`, stable `code`, UTC `timestamp`, optional `violations` |
 | Input validation | 400 malformed request; 422 well-formed invalid fields; 409 state/idempotency conflict |
 | Internationalization | `Accept-Language`: English and Turkish; English fallback |
 | JSON | `camelCase`; absent optional values omitted |
-| Date and time | UTC, RFC 3339 `date-time` |
+| Date and time | UTC, [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) `date-time` |
 | Chain status | Receipt-aware confirmation policy with reorg reconciliation |
 | Observability | OpenTelemetry OTLP for traces, metrics, and logs |
 | Load testing | k6 controlled arrival-rate scenarios with thresholds and metadata |
@@ -136,9 +141,9 @@ Read [infra/observability/README.md](infra/observability/README.md) for local se
 
 ## Quality and CI
 
-The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) defines review and implementation standards. CI runs Go formatting/vet/lint/unit tests with coverage, Helm lint/render validation, and amd64/arm64 image builds. Sonar coverage excludes only the k6 workload script, which is analyzed for code quality but is not measured by Go unit tests. The API startup path is included in coverage. On pushes to `main`, CI publishes architecture-specific `amd64-<commit>` and `arm64-<commit>` images, then publishes the multi-architecture `latest` and `sha-<commit>` tags. The image smoke check verifies the non-root user and embedded readiness probe, then starts the image without `DATABASE_URL` and checks that startup fails with the expected configuration error; CI does not run the API against PostgreSQL or an EVM node. Configure the required `DOCKERHUB_TOKEN` secret; `DOCKERHUB_USERNAME` can be set as a repository variable or secret and defaults to `suayb`. When `SONAR_TOKEN` is configured, CI waits for the SonarCloud quality gate. No RPC key or API key is committed.
+The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) defines review and implementation standards. CI runs Go formatting/vet/lint/unit tests with coverage, Helm lint/render validation, and amd64/arm64 image builds. Sonar coverage excludes only the k6 workload script, which is analyzed for code quality but is not measured by Go unit tests. The API startup path is included in coverage. On pushes to `main`, CI publishes architecture-specific `amd64-<commit>` and `arm64-<commit>` images, then publishes the multi-architecture `latest` and `sha-<commit>` tags. The image smoke check verifies the non-root user and embedded readiness probe, then starts the image without `DATABASE_URL` and checks that startup fails with the expected configuration error; CI does not run the API against PostgreSQL or an EVM node. Configure the required `DOCKERHUB_TOKEN` secret; `DOCKERHUB_USERNAME` can be set as a repository variable or secret and defaults to `suayb`. CI requires `SONAR_TOKEN` on `main` and waits for the SonarCloud quality gate. No RPC key or API key is committed.
 
-## Docker Compose
+## Docker Compose Support
 
 Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. `COMPOSE_EVM_RPC_URL` defaults to `http://host.docker.internal:8545`; set it to an RPC endpoint reachable from the API container. The Compose-specific `COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT` and `COMPOSE_K6_OTEL_HTTP_EXPORTER_ENDPOINT` default to the LGTM service and can be changed for an external collector. These settings are separate from the host endpoints in `.env.example`. Copy `.env.example` to `.env`, replace the example passwords and `API_KEY`, and configure the chain before starting the app profile:
 
