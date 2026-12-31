@@ -1,14 +1,17 @@
 # Decentralized Payment System with Go
 
 [![CI](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml/badge.svg)](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml)
-[![Quality Gate](https://img.shields.io/sonar/quality_gate/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=SonarCloud%20Quality%20Gate)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
-[![Coverage](https://img.shields.io/sonar/coverage/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=SonarCloud%20Coverage)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
+[![Go Fiber Quality Gate](https://img.shields.io/sonar/quality_gate/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Go%20Fiber%20Quality%20Gate)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
+[![Go Fiber Coverage](https://img.shields.io/sonar/coverage/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Go%20Fiber%20Coverage)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
+[![Go Fiber Image Size](https://img.shields.io/docker/image-size/suayb/decentralized-payment-system-go/latest?arch=amd64&label=Go%20Fiber%20Image%20Size)](https://hub.docker.com/r/suayb/decentralized-payment-system-go)
+[![Grafana](https://img.shields.io/badge/Grafana-Observability-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Fiber](https://img.shields.io/badge/Fiber-3.8.0-00ACD7?logo=go&logoColor=white)](https://gofiber.io/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-19-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![k6](https://img.shields.io/badge/k6-2.4.0-7D64FF?logo=k6&logoColor=white)](https://grafana.com/oss/k6/)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-000000?logo=opentelemetry&logoColor=white)](https://opentelemetry.io/)
 [![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Docker Compose](https://img.shields.io/badge/Docker_Compose-Orchestration-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 [![Helm](https://img.shields.io/badge/Helm-Chart-0F1689?logo=helm&logoColor=white)](https://helm.sh/)
 
 A non-custodial Go API for creating and tracking native-asset payments on one configured EVM network. Clients sign and broadcast transactions with their own wallets. The service verifies transactions and receipts through JSON-RPC; it never stores or uses wallet private keys.
@@ -19,17 +22,26 @@ The wallet broadcasts directly to the EVM network; the API verifies and tracks p
 
 ## Table of Contents
 
-1. [Project scope](#project-scope)
-2. [Run locally](#run-locally)
-3. [Payment flow](#payment-flow)
-4. [Workload and interpretation](#workload-and-interpretation)
-5. [Application standards](#application-standards)
-6. [Architecture and technologies](#architecture-and-technologies)
+1. [Requirements](#requirements)
+2. [Project scope](#project-scope)
+3. [Run locally](#run-locally)
+4. [Payment flow](#payment-flow)
+5. [Workload and interpretation](#workload-and-interpretation)
+6. [Application standards](#application-standards)
+   - [Application technologies](#application-technologies)
 7. [Observability](#observability)
 8. [Quality and CI](#quality-and-ci)
 9. [Docker Compose](#docker-compose)
 10. [Helm](#helm)
 11. [Results](#results)
+
+## Requirements
+
+- Go 1.27.5 and `psql` for running the API and applying migrations directly.
+- PostgreSQL 19 and an EVM JSON-RPC endpoint for local API use. The endpoint's chain ID must match `EVM_CHAIN_ID`.
+- k6 2.4.0 is optional for local load runs; Compose and Helm use the k6 container image.
+- Docker Engine and Docker Compose for the optional local stack.
+- Kubernetes and Helm 3 for chart deployment.
 
 ## Project scope
 
@@ -42,7 +54,7 @@ Token contracts, server-side signing/broadcast, swaps, bridges, fiat settlement,
 Normal local development uses installed PostgreSQL and an EVM JSON-RPC endpoint. Docker is optional.
 
 ```sh
-cp .env.example .env
+test -f .env || cp .env.example .env
 ```
 
 Create the local database and role if needed, then apply the versioned SQL migration. Set `DATABASE_URL`, `EVM_RPC_URL`, `EVM_CHAIN_ID`, and a random `API_KEY` in `.env`. Start the API:
@@ -55,7 +67,7 @@ set +a
 ./scripts/run-local.sh
 ```
 
-Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and the configured EVM RPC. The API listens on port `8080` by default. API requests require `X-API-Key`.
+Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and the configured EVM RPC. The API listens on port `8080` by default. API requests require `X-API-Key`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
 
 ## Payment flow
 
@@ -75,37 +87,44 @@ k6 currently uses controlled arrival-rate journeys with warm-up, measured repeti
 
 Record chain fixture, RPC mode, chain ID, confirmation policy, service/database/generator limits, versions, and workload settings for every run. Local-chain API throughput and real-network confirmation latency are different measurements and must be reported separately. Do not treat a public RPC provider's rate limit or network conditions as application capacity.
 
+See the [k6 workload guide](load/k6/README.md) for scenario settings and result files.
+
 ## Application standards
 
 | Area | Convention |
 |---|---|
 | API documentation | Huma-generated OpenAPI |
-| API authentication | Configured API key for the initial service boundary |
+| Authentication | Configured API key for the initial service boundary |
 | Database | PostgreSQL with versioned SQL migrations |
 | Persistence | GORM with database constraints for idempotency and transaction uniqueness |
 | Amounts | Positive integer strings in the native asset's smallest unit; PostgreSQL `NUMERIC(78,0)` |
 | Error handling | RFC 9457 `application/problem+json`, stable `code`, UTC `timestamp`, optional `violations` |
 | Input validation | 400 malformed request; 422 well-formed invalid fields; 409 state/idempotency conflict |
-| Localization | `Accept-Language`: English and Turkish; English fallback |
+| Internationalization | `Accept-Language`: English and Turkish; English fallback |
 | JSON | `camelCase`; absent optional values omitted |
 | Date and time | UTC, RFC 3339 `date-time` |
 | Chain status | Receipt-aware confirmation policy with reorg reconciliation |
 | Observability | OpenTelemetry OTLP for traces, metrics, and logs |
 | Load testing | k6 controlled arrival-rate scenarios with thresholds and metadata |
 
-## Architecture and technologies
+### Application technologies
 
 | Layer | Technology |
 |---|---|
+| Framework | Fiber 3.8.0 |
 | Runtime | Go 1.27.5 |
-| HTTP | Fiber 3.8.0 |
+| HTTP server | FastHTTP, through Fiber |
+| Concurrency | Goroutines |
 | Typed API and OpenAPI | Huma 2.41.0 |
-| ORM and pool | GORM 1.31.2 / `database/sql` |
+| ORM | GORM 1.31.2 |
+| Connection pool | `database/sql` |
 | Database | PostgreSQL 19 |
+| Cache | Not used; payment state is read from PostgreSQL |
 | EVM RPC | go-ethereum `ethclient` 1.17.12 |
 | Telemetry | OpenTelemetry over OTLP/HTTP |
 | Load generator | k6 2.4.0 |
-| Static analysis | golangci-lint and SonarCloud |
+| Linter | golangci-lint v2.16.0 |
+| Code quality | SonarCloud |
 
 Runtime packages are organized by responsibility under `internal/`: controllers expose HTTP, services coordinate payment use cases, repositories own persistence, the chain package handles RPC, and a worker reconciles receipts. SQL changes live in `infra/postgres/migrations/` and are not applied through ORM auto-migration.
 
@@ -117,28 +136,67 @@ Read [infra/observability/README.md](infra/observability/README.md) for local se
 
 ## Quality and CI
 
-The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) defines review and implementation standards. CI runs Go formatting/vet/lint/tests with coverage, Helm lint/render validation, and amd64/arm64 image builds without publishing. The image smoke check verifies the non-root user and embedded readiness probe, then starts the image without `DATABASE_URL` and checks that startup fails with the expected configuration error. It does not run the API against PostgreSQL or an EVM node. When `SONAR_TOKEN` is configured, CI also waits for the SonarCloud quality gate. Credentials are supplied through GitHub secrets; no RPC key or API key is committed. SonarCloud badges become live after the project is provisioned and analysis has run.
+The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) defines review and implementation standards. CI runs Go formatting/vet/lint/unit tests with coverage, Helm lint/render validation, and amd64/arm64 image builds. Sonar coverage excludes only the k6 workload script, which is analyzed for code quality but is not measured by Go unit tests. The API startup path is included in coverage. On pushes to `main`, CI publishes architecture-specific `amd64-<commit>` and `arm64-<commit>` images, then publishes the multi-architecture `latest` and `sha-<commit>` tags. The image smoke check verifies the non-root user and embedded readiness probe, then starts the image without `DATABASE_URL` and checks that startup fails with the expected configuration error; CI does not run the API against PostgreSQL or an EVM node. Configure the required `DOCKERHUB_TOKEN` secret; `DOCKERHUB_USERNAME` can be set as a repository variable or secret and defaults to `suayb`. When `SONAR_TOKEN` is configured, CI waits for the SonarCloud quality gate. No RPC key or API key is committed.
 
 ## Docker Compose
 
-Compose is optional. It can start PostgreSQL and LGTM, while the API uses a host-installed local EVM RPC endpoint through `host.docker.internal` by default. Configure `API_KEY` and chain settings in `.env`, then start the application profile:
+Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Both profiles use the EVM RPC endpoint on the host through `host.docker.internal:8545` by default; Compose does not start an EVM node. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set the chain settings before starting the app profile:
 
 ```sh
-docker compose --profile app up --build
+test -f .env || cp .env.example .env
+# Edit .env: use a random POSTGRES_PASSWORD and API_KEY, and configure EVM_RPC_URL/EVM_CHAIN_ID.
+docker compose --profile app up --build -d
+docker compose ps
 ```
 
-To run the k6 workload in Compose, use the `load` profile; it starts the API and waits for readiness:
+The SQL file mounted into PostgreSQL's init directory runs only when the named data volume is first initialized and empty. Existing volumes do not automatically apply later migration files; apply schema changes explicitly with `scripts/migrate.sh` against the target `DATABASE_URL`.
+
+The API is available at `http://127.0.0.1:8080`; liveness and readiness are `/livez` and `/readyz`. To run the k6 workload, use the `load` profile; it waits for API readiness and writes result files under `./results` by default:
 
 ```sh
-docker compose --profile load run --rm k6
+docker compose --profile load run --build --rm k6
 ```
 
-See `compose.yaml` and the local observability guide for resource controls and environment variables.
-The API pool uses `DB_POOL_MAX_CONNS` (default 32), `DB_POOL_MAX_IDLE_CONNS` (default 8), and `DB_CONN_MAX_LIFETIME` (default 30m); Compose passes these environment values into the container.
+Stop the Compose services without deleting persistent database or LGTM data:
+
+```sh
+docker compose --profile app down
+```
+
+`docker compose --profile app down -v` removes the named `postgres-data` and `lgtm-data` volumes and deletes their contents.
+
+See `compose.yaml` and the local observability guide for resource controls and environment variables. The API pool uses `DB_POOL_MAX_CONNS` (default 32), `DB_POOL_MAX_IDLE_CONNS` (default 8), and `DB_CONN_MAX_LIFETIME` (default 30m).
 
 ## Helm
 
-The Helm chart deploys the API and can optionally create a k6 Job. PostgreSQL and an EVM RPC endpoint are configured separately. Review and set secrets and resource limits before installing; the default values are development-oriented examples. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. The k6 Job writes summary files to ephemeral pod storage by default; copy them from the completed pod before deleting it, or set `k6.existingResultsPVC` to an existing claim for persistent output. OTLP metrics remain in the configured observability backend.
+The chart deploys the API and can optionally create a k6 Job. PostgreSQL, an EVM JSON-RPC endpoint, and an OTLP collector are external to the chart and must be reachable from the cluster. The chart does not apply SQL migrations; apply `infra/postgres/migrations/001_create_payments.sql` out of band, for example with `scripts/migrate.sh` using the target database URL, before deploying. Create the chart's referenced Secret in the same Kubernetes namespace as the Helm release; it must contain `database-url`, `evm-rpc-url`, and `api-key`. Keep the env file outside the repository.
+
+```sh
+kubectl create namespace payments --dry-run=client -o yaml | kubectl apply -f -
+kubectl --namespace payments create secret generic payment-api-secrets \
+  --from-env-file=/secure/path/payment-api.env
+```
+
+Validate and render the chart:
+
+```sh
+helm lint ./helm/payment-api
+helm template payment-api ./helm/payment-api
+helm template payment-api ./helm/payment-api --set k6.enabled=true
+```
+
+Install or upgrade with the image published by the CI workflow:
+
+```sh
+helm upgrade --install payment-api ./helm/payment-api \
+  --namespace payments --create-namespace \
+  --set image.repository=suayb/decentralized-payment-system-go \
+  --set image.tag=latest \
+  --wait
+helm --namespace payments list
+```
+
+The secret env file uses one `key=value` entry per line for `database-url`, `evm-rpc-url`, and `api-key`. Enable the optional k6 Job during install or upgrade with `--set k6.enabled=true`. It writes summary files to ephemeral pod storage by default; copy them before the Job's pod is removed, or set `k6.existingResultsPVC` to a pre-created claim. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. Set resource limits and telemetry endpoints in chart values for the target cluster. Remove the release with `helm --namespace payments uninstall payment-api`.
 
 ## Results
 

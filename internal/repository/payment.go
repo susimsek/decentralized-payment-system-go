@@ -13,6 +13,8 @@ import (
 
 type Payments struct{ db *gorm.DB }
 
+const paymentIDCondition = "id = ?"
+
 func NewPayments(db *gorm.DB) *Payments { return &Payments{db: db} }
 
 func (r *Payments) Create(ctx context.Context, payment *entity.Payment) error {
@@ -28,7 +30,7 @@ func (r *Payments) Create(ctx context.Context, payment *entity.Payment) error {
 
 func (r *Payments) Get(ctx context.Context, id uuid.UUID) (entity.Payment, error) {
 	var payment entity.Payment
-	err := r.db.WithContext(ctx).First(&payment, "id = ?", id).Error
+	err := r.db.WithContext(ctx).First(&payment, paymentIDCondition, id).Error
 	return payment, err
 }
 
@@ -41,7 +43,7 @@ func (r *Payments) ByIdempotencyKey(ctx context.Context, key string) (entity.Pay
 func (r *Payments) AttachTransaction(ctx context.Context, id uuid.UUID, txHash string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
 			return err
 		}
 		if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && *payment.TransactionHash == txHash {
@@ -73,7 +75,7 @@ func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity
 func (r *Payments) SetChainState(ctx context.Context, id uuid.UUID, status, blockHash, reason string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
 			return err
 		}
 		if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {

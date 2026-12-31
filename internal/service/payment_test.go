@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,13 +21,22 @@ const (
 )
 
 type paymentStore struct {
-	mu       sync.Mutex
-	payments map[uuid.UUID]entity.Payment
-	keys     map[string]uuid.UUID
-	hashes   map[string]uuid.UUID
-	barrier  bool
-	lookups  atomic.Int32
-	ready    chan struct{}
+	mu             sync.Mutex
+	payments       map[uuid.UUID]entity.Payment
+	keys           map[string]uuid.UUID
+	hashes         map[string]uuid.UUID
+	createErr      error
+	getErr         error
+	getErrAfter    int
+	getCalls       int
+	lookupErr      error
+	attachErr      error
+	batchErr       error
+	setErr         error
+	attachAfterErr *entity.Payment
+	barrier        bool
+	lookups        atomic.Int32
+	ready          chan struct{}
 }
 
 func newPaymentStore() *paymentStore {
@@ -36,6 +46,9 @@ func newPaymentStore() *paymentStore {
 func (s *paymentStore) Create(_ context.Context, payment *entity.Payment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.createErr != nil {
+		return s.createErr
+	}
 	if _, exists := s.keys[payment.IdempotencyKey]; exists {
 		return gorm.ErrDuplicatedKey
 	}
@@ -47,6 +60,12 @@ func (s *paymentStore) Create(_ context.Context, payment *entity.Payment) error 
 func (s *paymentStore) Get(_ context.Context, id uuid.UUID) (entity.Payment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.getErr != nil {
+		s.getCalls++
+		if s.getErrAfter == 0 || s.getCalls >= s.getErrAfter {
+			return entity.Payment{}, s.getErr
+		}
+	}
 	payment, exists := s.payments[id]
 	if !exists {
 		return entity.Payment{}, gorm.ErrRecordNotFound
@@ -64,6 +83,9 @@ func (s *paymentStore) ByIdempotencyKey(_ context.Context, key string) (entity.P
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lookupErr != nil {
+		return entity.Payment{}, s.lookupErr
+	}
 	id, exists := s.keys[key]
 	if !exists {
 		return entity.Payment{}, gorm.ErrRecordNotFound
@@ -74,6 +96,12 @@ func (s *paymentStore) ByIdempotencyKey(_ context.Context, key string) (entity.P
 func (s *paymentStore) AttachTransaction(_ context.Context, id uuid.UUID, hash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.attachErr != nil {
+		if s.attachAfterErr != nil {
+			s.payments[id] = *s.attachAfterErr
+		}
+		return s.attachErr
+	}
 	if other, exists := s.hashes[hash]; exists && other != id {
 		return gorm.ErrDuplicatedKey
 	}
@@ -94,6 +122,9 @@ func (s *paymentStore) AttachTransaction(_ context.Context, id uuid.UUID, hash s
 func (s *paymentStore) ReconciliationBatch(context.Context, int) ([]entity.Payment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.batchErr != nil {
+		return nil, s.batchErr
+	}
 	payments := make([]entity.Payment, 0, len(s.payments))
 	for _, payment := range s.payments {
 		if payment.Status == entity.PaymentSubmitted || payment.Status == entity.PaymentConfirmed || payment.Status == entity.PaymentFailed || payment.Status == entity.PaymentReorged {
@@ -106,6 +137,9 @@ func (s *paymentStore) ReconciliationBatch(context.Context, int) ([]entity.Payme
 func (s *paymentStore) SetChainState(_ context.Context, id uuid.UUID, status, blockHash, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.setErr != nil {
+		return s.setErr
+	}
 	payment := s.payments[id]
 	payment.Status = status
 	if blockHash == "" {
@@ -279,5 +313,229 @@ func TestReconcileMovesRemovedConfirmedReceiptToReorged(t *testing.T) {
 	}
 	if got := store.payments[id].Status; got != entity.PaymentReorged {
 		t.Fatalf("reorged payment status = %s, want reorged", got)
+	}
+}
+
+func TestCreateValidationAndStoreErrors(t *testing.T) {
+	valid := CreatePayment{IdempotencyKey: "payment-key-05", Payer: testPayer, Recipient: testRecipient, AmountWei: "1"}
+	for _, tc := range []struct {
+		name  string
+		input CreatePayment
+		field string
+	}{
+		{name: "short idempotency key", input: CreatePayment{IdempotencyKey: "short", Payer: testPayer, Recipient: testRecipient, AmountWei: "1"}, field: "Idempotency-Key"},
+		{name: "long idempotency key", input: CreatePayment{IdempotencyKey: strings.Repeat("k", 129), Payer: testPayer, Recipient: testRecipient, AmountWei: "1"}, field: "Idempotency-Key"},
+		{name: "invalid payer", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: "bad", Recipient: testRecipient, AmountWei: "1"}, field: "payerAddress"},
+		{name: "invalid recipient", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: testPayer, Recipient: "bad", AmountWei: "1"}, field: "recipientAddress"},
+		{name: "invalid amount", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: testPayer, Recipient: testRecipient, AmountWei: "not-an-integer"}, field: "amountWei"},
+		{name: "zero amount", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: testPayer, Recipient: testRecipient, AmountWei: "0"}, field: "amountWei"},
+		{name: "too many amount digits", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: testPayer, Recipient: testRecipient, AmountWei: strings.Repeat("9", 79)}, field: "amountWei"},
+		{name: "noncanonical amount", input: CreatePayment{IdempotencyKey: valid.IdempotencyKey, Payer: testPayer, Recipient: testRecipient, AmountWei: "01"}, field: "amountWei"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			application := NewPayments(newPaymentStore(), &chainClient{}, 31337, 2)
+			_, err := application.Create(context.Background(), tc.input)
+			var fieldError *FieldError
+			if !errors.As(err, &fieldError) || fieldError.Field != tc.field || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Create() error = %v, want invalid %s field", err, tc.field)
+			}
+		})
+	}
+
+	store := newPaymentStore()
+	store.lookupErr = errors.New("database unavailable")
+	if _, err := NewPayments(store, &chainClient{}, 31337, 2).Create(context.Background(), valid); err == nil || !strings.Contains(err.Error(), "find idempotent payment") {
+		t.Fatalf("Create() lookup failure = %v", err)
+	}
+	store = newPaymentStore()
+	store.createErr = errors.New("database unavailable")
+	if _, err := NewPayments(store, &chainClient{}, 31337, 2).Create(context.Background(), valid); err == nil || !strings.Contains(err.Error(), "create payment intent") {
+		t.Fatalf("Create() insert failure = %v", err)
+	}
+}
+
+func TestGetMapsNotFoundAndDatabaseErrors(t *testing.T) {
+	store := newPaymentStore()
+	application := NewPayments(store, &chainClient{}, 31337, 2)
+	if _, err := application.Get(context.Background(), uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing Get() error = %v, want not found", err)
+	}
+	store.getErr = errors.New("database unavailable")
+	if _, err := application.Get(context.Background(), uuid.New()); err == nil || !strings.Contains(err.Error(), "get payment") {
+		t.Fatalf("failed Get() error = %v", err)
+	}
+}
+
+func TestSubmitFailureAndIdempotentPaths(t *testing.T) {
+	validHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	newPending := func() (*paymentStore, *Payments, uuid.UUID) {
+		store := newPaymentStore()
+		id := uuid.New()
+		store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending, PayerAddress: testPayer, RecipientAddress: testRecipient, AmountWei: "99"}
+		return store, NewPayments(store, &chainClient{}, 31337, 2), id
+	}
+
+	store, application, id := newPending()
+	_, err := application.Submit(context.Background(), id, "bad")
+	var fieldError *FieldError
+	if !errors.As(err, &fieldError) || fieldError.Field != "transactionHash" {
+		t.Fatalf("invalid hash error = %v", err)
+	}
+
+	store, application, id = newPending()
+	application.chain = &chainClient{verifyErr: chain.ErrTransactionNotFound}
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+		t.Fatalf("not-yet-visible transaction error = %v", err)
+	}
+
+	store, application, id = newPending()
+	application.chain = &chainClient{verifyErr: chain.ErrInvalidTransfer}
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mismatched transfer error = %v", err)
+	}
+
+	store, application, id = newPending()
+	application.chain = &chainClient{verifyErr: errors.New("RPC unavailable")}
+	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "transaction does not match payment") {
+		t.Fatalf("RPC failure error = %v", err)
+	}
+
+	store, application, id = newPending()
+	store.attachErr = gorm.ErrDuplicatedKey
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate attach error = %v", err)
+	}
+
+	store, application, id = newPending()
+	store.attachErr = errors.New("database unavailable")
+	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "attach transaction") {
+		t.Fatalf("attach storage error = %v", err)
+	}
+	store.getErr = errors.New("database unavailable")
+	store.getErrAfter = 2
+	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "attach transaction") {
+		t.Fatalf("attach and reread error = %v", err)
+	}
+
+	store, application, id = newPending()
+	store.attachErr = errors.New("concurrent attach")
+	store.attachAfterErr = &entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &validHash}
+	if payment, err := application.Submit(context.Background(), id, validHash); err != nil || payment.Status != entity.PaymentSubmitted {
+		t.Fatalf("concurrent same transaction attach = %#v, %v", payment, err)
+	}
+
+	store, application, id = newPending()
+	store.attachErr = errors.New("concurrent state change")
+	store.attachAfterErr = &entity.Payment{ID: id, Status: entity.PaymentConfirmed}
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+		t.Fatalf("concurrent different state attach error = %v", err)
+	}
+
+	submittedHash := strings.ToUpper(validHash)
+	store, application, id = newPending()
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &submittedHash}
+	if payment, err := application.Submit(context.Background(), id, validHash); err != nil || payment.Status != entity.PaymentSubmitted {
+		t.Fatalf("idempotent submitted transaction = %#v, %v", payment, err)
+	}
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &submittedHash}
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+		t.Fatalf("confirmed payment submit error = %v", err)
+	}
+}
+
+func TestReconcileHandlesEmptyBatchesErrorsAndReorgs(t *testing.T) {
+	store := newPaymentStore()
+	application := NewPayments(store, &chainClient{}, 31337, 2)
+	if err := application.Reconcile(context.Background()); err != nil {
+		t.Fatalf("empty reconciliation: %v", err)
+	}
+	store.batchErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "load payments") {
+		t.Fatalf("batch error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{reconcileErr: errors.New("RPC unavailable")}, 31337, 2)
+	hash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	id := uuid.New()
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &hash}
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "reconcile chain receipt") {
+		t.Fatalf("RPC reconciliation error = %v", err)
+	}
+
+	store.setErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "update reconciliation check time") {
+		t.Fatalf("RPC touch error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: "new-block", reason: "confirmed"}, 31337, 2)
+	oldHash := "old-block"
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash, ReceiptBlockHash: &oldHash}
+	if err := application.Reconcile(context.Background()); err != nil || store.payments[id].Status != entity.PaymentReorged {
+		t.Fatalf("changed receipt block result = %v, payment = %#v", err, store.payments[id])
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: "new-block", reason: "confirmed"}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &hash}
+	store.setErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "update reconciled payment state") {
+		t.Fatalf("state update error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{reconcileErr: chain.ErrReceiptNotFound}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &hash}
+	if err := application.Reconcile(context.Background()); err != nil || store.payments[id].Status != entity.PaymentSubmitted {
+		t.Fatalf("missing unconfirmed receipt result = %v, payment = %#v", err, store.payments[id])
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{reconcileErr: chain.ErrReceiptNotFound}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash}
+	store.setErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "record receipt reorg") {
+		t.Fatalf("removed receipt write error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{reconcileErr: chain.ErrReceiptNotFound}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &hash}
+	store.setErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "update reconciliation check time") {
+		t.Fatalf("missing receipt touch error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: "new-block", reason: "confirmed"}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash, ReceiptBlockHash: &oldHash}
+	store.setErr = errors.New("database unavailable")
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "record receipt block change") {
+		t.Fatalf("changed receipt block write error = %v", err)
+	}
+
+	store = newPaymentStore()
+	application = NewPayments(store, &chainClient{}, 31337, 2)
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted}
+	if err := application.Reconcile(context.Background()); err != nil {
+		t.Fatalf("submitted payment without hash: %v", err)
+	}
+}
+
+func TestRepositoryValueHandlesNilAndPresentValues(t *testing.T) {
+	if got := repositoryValue(nil); got != "" {
+		t.Fatalf("repositoryValue(nil) = %q, want empty string", got)
+	}
+	value := "0xblock"
+	if got := repositoryValue(&value); got != value {
+		t.Fatalf("repositoryValue(&value) = %q, want %q", got, value)
+	}
+}
+
+func TestFieldErrorMethods(t *testing.T) {
+	fieldError := &FieldError{Field: "amountWei", Message: "invalid amount"}
+	if fieldError.Error() != "invalid amount" || !errors.Is(fieldError, ErrInvalid) {
+		t.Fatalf("field error methods returned unexpected values: %v", fieldError)
 	}
 }

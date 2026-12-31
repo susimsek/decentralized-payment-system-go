@@ -16,10 +16,10 @@ const RESULTS_DIR = __ENV.RESULTS_DIR || `results/${RUN_ID}`;
 if (!API_KEY || API_KEY.length < 32) throw new Error('API_KEY must be configured and contain at least 32 characters');
 if (!['warmup', 'measure'].includes(RUN_PHASE)) throw new Error('RUN_PHASE must be warmup or measure');
 if (!/^[A-Za-z0-9._-]+$/.test(RUN_ID)) throw new Error('RUN_ID may contain only letters, digits, dot, underscore, and hyphen');
-if (!/^0x[0-9a-fA-F]{40}$/.test(PAYER) || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT)) {
+if (!/^0x[\da-fA-F]{40}$/.test(PAYER) || !/^0x[\da-fA-F]{40}$/.test(RECIPIENT)) {
   throw new Error('PAYER_ADDRESS and RECIPIENT_ADDRESS must be EVM addresses');
 }
-if (!/^[1-9][0-9]{0,77}$/.test(AMOUNT_WEI)) throw new Error('AMOUNT_WEI must be a positive base-10 integer');
+if (!/^[1-9]\d{0,77}$/.test(AMOUNT_WEI)) throw new Error('AMOUNT_WEI must be a positive base-10 integer');
 
 const journeySuccess = new Rate('journey_success');
 const journeyDuration = new Trend('journey_duration', true);

@@ -16,7 +16,7 @@ Improve the payment application with the smallest change that clearly improves c
 3. Identify concrete defects, redundant work, stale branches, unsafe assumptions, and missing evidence. Prioritize payment correctness and data/security risks, then maintainability, then measured performance.
 4. Prefer Fiber, Huma, GORM, go-ethereum, and the standard library when their behavior meets this project's contract. Check Context7 and official documentation for version-sensitive or unsettled APIs.
 5. Apply the smallest reviewable change. Add a focused characterization test before a behavior-changing refactor when current behavior is not covered.
-6. Run focused tests/checks with disposable PostgreSQL and local EVM fixtures when requested or needed for an authorized implementation. Report precisely what ran and what remains unverified.
+6. Run focused unit tests with in-memory fakes and mocks, plus the relevant static and chart checks. Do not add integration tests or start PostgreSQL/EVM services for tests. Report precisely what ran and what remains unverified.
 
 Identify duplicated business knowledge rather than merging syntax that only looks similar. Trace questionable branches to their callers and verify their observable effect before removing them. Explain confirmed bug fixes separately from behavior-preserving refactors.
 
@@ -159,7 +159,7 @@ These rules define this service's contract and operational expectations. Runtime
 ### Tests and benchmark verification
 
 - Cover idempotency replay/mismatch/races, exact amount boundaries, malformed addresses/hash, chain mismatch, sender/recipient/value mismatch, transaction calldata, failed receipts, confirmations, RPC failure, and receipt reorgs.
-- Use disposable PostgreSQL and a local development EVM for writes. Never use a real customer wallet or production chain for tests.
+- Keep automated tests at the unit level with in-memory fakes and mocks. Do not add integration tests or connect tests to PostgreSQL/EVM services. Never use a real customer wallet or production chain.
 - Keep readiness/startup checks outside measured k6 journeys. Use the same payment workload, database fixture, chain fixture, RPC behavior, resource limits, and telemetry settings between repetitions.
 - Use a controlled local EVM for repeatable API-throughput measurements. Report public/test-network confirmation latency separately and identify the network/provider.
 - Use open arrival-rate scenarios, explicit thresholds, stable route names/tags, bounded VU allocation, and result metadata. Inspect generator CPU/memory and dropped iterations before blaming the service.
@@ -169,8 +169,10 @@ These rules define this service's contract and operational expectations. Runtime
 
 - Validate required environment values and positive ranges at startup. Do not make every literal configurable; expose a setting only when operators need to change it.
 - Do not put secrets in Compose values, Helm defaults, CI logs, README examples, or checked-in results. Use environment secrets/Secret resources and document required values.
-- CI should run Go tests with coverage, `go vet`, pinned lint, Sonar quality gate, Linux multi-architecture builds, image smoke checks, and Helm lint/render. Do not make deployment publication implicit unless explicitly configured.
-- Compose is optional for local orchestration; PostgreSQL, EVM, and LGTM may run as independently managed local services. Keep persistent volumes and health checks explicit.
+- CI should run Go tests with coverage, `go vet`, pinned lint, Sonar quality gate, Linux multi-architecture builds, image smoke checks, and Helm lint/render. Keep Sonar coverage exclusions limited to non-Go workload scripts; include the API startup path and application logic in the 90% coverage goal. Do not make deployment publication implicit unless explicitly configured.
+- README operational instructions must match the checked-in Compose and Helm values. Give the actual service/profile startup, status, and stop commands, required environment values, dependency boundaries, and persistence behavior; never imply that an ordinary stop resets data.
+- Compose is optional for local orchestration; PostgreSQL, EVM, and LGTM may run as independently managed local services. Keep persistent volumes and health checks explicit, and document host-service assumptions such as the local EVM endpoint when they apply.
+- Helm documentation must state which dependencies are external, the chart's actual Secret prerequisites, the image repository/tag values, and validated install/upgrade and cleanup commands. Explain optional k6 Job result persistence using the chart's PVC option without assuming one cluster-wide secret or storage model.
 - Helm defaults should be safe and minimal: probes, resources, security context, service account, non-root image, config/Secret references, and optional k6 Job. Chart validation should render feature combinations without contacting real services.
 
 ## Review output

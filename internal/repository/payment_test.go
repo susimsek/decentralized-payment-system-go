@@ -1,0 +1,268 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+var paymentColumns = []string{
+	"id", "idempotency_key", "chain_id", "payer_address", "recipient_address", "amount_wei",
+	"status", "transaction_hash", "receipt_block_hash", "created_at", "updated_at",
+}
+
+func mockRepository(t *testing.T) (*Payments, sqlmock.Sqlmock) {
+	t.Helper()
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewPayments(db), mock
+}
+
+func paymentRows(payment entity.Payment) *sqlmock.Rows {
+	return sqlmock.NewRows(paymentColumns).AddRow(payment.ID, payment.IdempotencyKey, payment.ChainID,
+		payment.PayerAddress, payment.RecipientAddress, payment.AmountWei, payment.Status,
+		payment.TransactionHash, payment.ReceiptBlockHash, payment.CreatedAt, payment.UpdatedAt)
+}
+
+func TestRepositoryReadsAndReconciliationBatch(t *testing.T) {
+	repository, mock := mockRepository(t)
+	id := uuid.New()
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	payment := entity.Payment{ID: id, IdempotencyKey: "repository-key", ChainID: 31337, PayerAddress: "payer", RecipientAddress: "recipient", AmountWei: "10", Status: entity.PaymentSubmitted, CreatedAt: created, UpdatedAt: created}
+
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).
+		WithArgs(id, 1).WillReturnRows(paymentRows(payment))
+	if got, err := repository.Get(context.Background(), id); err != nil || got.ID != id {
+		t.Fatalf("Get() = %#v, %v", got, err)
+	}
+
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE idempotency_key = \$1 ORDER BY "payments"\."id" LIMIT \$2`).
+		WithArgs(payment.IdempotencyKey, 1).WillReturnRows(paymentRows(payment))
+	if got, err := repository.ByIdempotencyKey(context.Background(), payment.IdempotencyKey); err != nil || got.ID != id {
+		t.Fatalf("ByIdempotencyKey() = %#v, %v", got, err)
+	}
+
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE status IN \(\$1,\$2,\$3,\$4\) ORDER BY updated_at ASC LIMIT \$5`).
+		WithArgs(entity.PaymentSubmitted, entity.PaymentConfirmed, entity.PaymentFailed, entity.PaymentReorged, 50).
+		WillReturnRows(paymentRows(payment))
+	if got, err := repository.ReconciliationBatch(context.Background(), 50); err != nil || len(got) != 1 || got[0].ID != id {
+		t.Fatalf("ReconciliationBatch() = %#v, %v", got, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryCreateCommitsPaymentAndInitialEvent(t *testing.T) {
+	repository, mock := mockRepository(t)
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: "create-payment-key", ChainID: 31337, PayerAddress: "payer", RecipientAddress: "recipient", AmountWei: "10", Status: entity.PaymentPending, CreatedAt: created, UpdatedAt: created}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectCommit()
+	if err := repository.Create(context.Background(), &payment); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryAttachTransactionIsIdempotentAndRejectsOtherStates(t *testing.T) {
+	repository, mock := mockRepository(t)
+	id := uuid.New()
+	txHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	submitted := entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &txHash}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(submitted))
+	mock.ExpectCommit()
+	if err := repository.AttachTransaction(context.Background(), id, txHash); err != nil {
+		t.Fatalf("idempotent attach: %v", err)
+	}
+
+	confirmed := entity.Payment{ID: id, Status: entity.PaymentConfirmed}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(confirmed))
+	mock.ExpectRollback()
+	if err := repository.AttachTransaction(context.Background(), id, txHash); err == nil {
+		t.Fatal("attach to confirmed payment succeeded")
+	}
+
+	pending := entity.Payment{ID: id, Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(pending))
+	mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectCommit()
+	if err := repository.AttachTransaction(context.Background(), id, txHash); err != nil {
+		t.Fatalf("attach to pending payment: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositorySetChainStateTouchesUnchangedAndAppendsTransition(t *testing.T) {
+	repository, mock := mockRepository(t)
+	id := uuid.New()
+	blockHash := "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	confirmed := entity.Payment{ID: id, Status: entity.PaymentConfirmed, ReceiptBlockHash: &blockHash}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(confirmed))
+	mock.ExpectExec(`UPDATE "payments" SET "updated_at"=CURRENT_TIMESTAMP WHERE "id" = \$1`).WithArgs(id).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	if err := repository.SetChainState(context.Background(), id, entity.PaymentConfirmed, blockHash, "same_state"); err != nil {
+		t.Fatalf("unchanged chain state: %v", err)
+	}
+
+	pending := entity.Payment{ID: id, Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(pending))
+	mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	mock.ExpectCommit()
+	if err := repository.SetChainState(context.Background(), id, entity.PaymentConfirmed, blockHash, "confirmation_policy_met"); err != nil {
+		t.Fatalf("chain state transition: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryHelpersAndCreateRollback(t *testing.T) {
+	if !IsNotFound(gorm.ErrRecordNotFound) || IsNotFound(nil) || !IsConflict(gorm.ErrDuplicatedKey) || IsConflict(nil) {
+		t.Fatal("database error classification returned an unexpected result")
+	}
+	if nullable("") != nil || nullable("hash") != "hash" || value(nil) != "" {
+		t.Fatal("nullable or value helper returned an unexpected result")
+	}
+	hash := "hash"
+	if value(&hash) != hash {
+		t.Fatal("value did not unwrap string pointer")
+	}
+
+	repository, mock := mockRepository(t)
+	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: "rollback-key", Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(errors.New("event insert failed"))
+	mock.ExpectRollback()
+	if err := repository.Create(context.Background(), &payment); err == nil {
+		t.Fatal("Create() succeeded after event insert failure")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+
+	repository, mock = mockRepository(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnError(errors.New("payment insert failed"))
+	mock.ExpectRollback()
+	if err := repository.Create(context.Background(), &payment); err == nil {
+		t.Fatal("Create() succeeded after payment insert failure")
+	}
+
+	repository, mock = mockRepository(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(payment.ID, 1).WillReturnError(sql.ErrNoRows)
+	mock.ExpectRollback()
+	if err := repository.SetChainState(context.Background(), payment.ID, entity.PaymentFailed, "", "failed"); err == nil {
+		t.Fatal("SetChainState() succeeded for a missing payment")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryTransactionMethodsRollBackOnWriteFailures(t *testing.T) {
+	id := uuid.New()
+	transactionHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name  string
+		setup func(sqlmock.Sqlmock)
+		call  func(*Payments) error
+	}{
+		{
+			name: "attach update failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
+					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentPending}))
+				mock.ExpectExec(`UPDATE "payments"`).WillReturnError(errors.New("write failed"))
+				mock.ExpectRollback()
+			},
+			call: func(repository *Payments) error {
+				return repository.AttachTransaction(context.Background(), id, transactionHash)
+			},
+		},
+		{
+			name: "attach event failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
+					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentPending}))
+				mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(errors.New("event write failed"))
+				mock.ExpectRollback()
+			},
+			call: func(repository *Payments) error {
+				return repository.AttachTransaction(context.Background(), id, transactionHash)
+			},
+		},
+		{
+			name: "chain state update failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
+					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentSubmitted}))
+				mock.ExpectExec(`UPDATE "payments"`).WillReturnError(errors.New("write failed"))
+				mock.ExpectRollback()
+			},
+			call: func(repository *Payments) error {
+				return repository.SetChainState(context.Background(), id, entity.PaymentConfirmed, "block", "confirmed")
+			},
+		},
+		{
+			name: "chain event failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
+					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentSubmitted}))
+				mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(errors.New("event write failed"))
+				mock.ExpectRollback()
+			},
+			call: func(repository *Payments) error {
+				return repository.SetChainState(context.Background(), id, entity.PaymentConfirmed, "block", "confirmed")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository, mock := mockRepository(t)
+			tc.setup(mock)
+			if err := tc.call(repository); err == nil {
+				t.Fatal("transaction succeeded after a database write failure")
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

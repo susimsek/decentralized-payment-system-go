@@ -24,7 +24,7 @@ This repository contains a Go API for non-custodial native-asset payments on one
 ## Project workflow
 
 - Use the Go toolchain and dependency versions configured in `go.mod` and CI.
-- Use local/disposable PostgreSQL and EVM fixtures for write-path verification. Do not submit transactions to a public network in tests.
+- Keep automated tests unit-level: use in-memory fakes and mocks; do not add integration tests or start PostgreSQL/EVM services for tests. Do not submit transactions to any public network.
 - Run focused checks and the appropriate Go/static-analysis/Helm checks for changed behavior; report exactly what ran and any unverified provider/network behavior.
 - Do not run k6 or replace retained benchmark results unless the user requests a benchmark. Keep health probes outside timed journeys and preserve result metadata.
 - Do not commit, publish, or send messages unless requested.

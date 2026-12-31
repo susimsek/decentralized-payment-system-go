@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
 
@@ -48,6 +49,81 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 	}
 }
 
+func TestProblemCodeCoversHTTPStatuses(t *testing.T) {
+	for status, want := range map[int]string{
+		http.StatusBadRequest: "BAD_REQUEST", http.StatusPaymentRequired: "PAYMENT_REQUIRED",
+		http.StatusTooManyRequests: "TOO_MANY_REQUESTS", http.StatusUnprocessableEntity: "VALIDATION_ERROR",
+		http.StatusUnauthorized: "UNAUTHORIZED", http.StatusForbidden: "FORBIDDEN", http.StatusNotFound: "NOT_FOUND",
+		http.StatusMethodNotAllowed: "METHOD_NOT_ALLOWED", http.StatusNotAcceptable: "NOT_ACCEPTABLE",
+		http.StatusRequestTimeout: "REQUEST_TIMEOUT", http.StatusRequestEntityTooLarge: "CONTENT_TOO_LARGE",
+		http.StatusUnsupportedMediaType: "UNSUPPORTED_MEDIA_TYPE", http.StatusConflict: "CONFLICT",
+		http.StatusInternalServerError: "INTERNAL_ERROR", http.StatusServiceUnavailable: "SERVICE_UNAVAILABLE",
+		599: "HTTP_599",
+	} {
+		if got := problemCode(status); got != want {
+			t.Errorf("problemCode(%d) = %q, want %q", status, got, want)
+		}
+		problem := newProblem(status, "ignored detail")
+		if problem.Code != want || problem.Status != status || problem.Timestamp.IsZero() {
+			t.Errorf("newProblem(%d) = %#v", status, problem)
+		}
+	}
+	problem := &Problem{Detail: "problem detail"}
+	if problem.Error() != "problem detail" || problem.GetStatus() != 0 {
+		t.Fatalf("Problem methods returned unexpected result: %#v", problem)
+	}
+}
+
+func TestValidationCodesAndMessageKeys(t *testing.T) {
+	for _, tc := range []struct{ message, want string }{
+		{"field is required", "REQUIRED"},
+		{"field must not be empty", "EMPTY"},
+		{"malformed input", "INVALID_VALUE"},
+	} {
+		if got := validationCode(tc.message); got != tc.want {
+			t.Errorf("validationCode(%q) = %q, want %q", tc.message, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ code, field, want string }{
+		{"REQUIRED", "unknown", "validation.required"},
+		{"EMPTY", "unknown", "validation.empty"},
+		{"INVALID_VALUE", "amountWei", "validation.payment.amount"},
+		{"INVALID_VALUE", "payerAddress", "validation.payment.address"},
+		{"INVALID_VALUE", "recipientAddress", "validation.payment.address"},
+		{"INVALID_VALUE", "transactionHash", "validation.payment.transactionHash"},
+		{"INVALID_VALUE", "Idempotency-Key", "validation.payment.idempotencyKey"},
+		{"INVALID_VALUE", "unknown", "validation.invalid"},
+	} {
+		if got := validationMessageKey(tc.code, tc.field); got != tc.want {
+			t.Errorf("validationMessageKey(%q, %q) = %q, want %q", tc.code, tc.field, got, tc.want)
+		}
+	}
+}
+
+func TestHumaValidationErrorsBecomeProblemViolations(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		err    error
+		field  string
+		code   string
+	}{
+		{http.StatusUnprocessableEntity, &huma.ErrorDetail{Message: "field is required", Location: "body.amountWei"}, "amountWei", "REQUIRED"},
+		{http.StatusBadRequest, &huma.ErrorDetail{Message: "field must not be empty", Location: "header.Idempotency-Key"}, "Idempotency-Key", "EMPTY"},
+		{http.StatusBadRequest, errors.New("invalid request"), "request", "INVALID_VALUE"},
+	} {
+		statusError, ok := huma.NewError(tc.status, "validation", tc.err).(*Problem)
+		if !ok || statusError.Status != tc.status || len(statusError.Violations) != 1 {
+			t.Fatalf("NewError() = %#v", statusError)
+		}
+		if statusError.Violations[0].Field != tc.field || statusError.Violations[0].Code != tc.code {
+			t.Errorf("violations = %#v, want %s/%s", statusError.Violations, tc.field, tc.code)
+		}
+	}
+	if statusError, ok := huma.NewError(http.StatusInternalServerError, "internal").(*Problem); !ok || statusError.Status != http.StatusInternalServerError {
+		t.Fatalf("internal error mapping = %#v", statusError)
+	}
+}
+
 func TestConflictMapsToCommonProblemDetailsCode(t *testing.T) {
 	statusError := mapError(service.ErrConflict)
 	problem, ok := errors.AsType[*Problem](statusError)
@@ -62,5 +138,14 @@ func TestConflictMapsToCommonProblemDetailsCode(t *testing.T) {
 	}
 	if got := problem.ContentType("application/json"); got != "application/problem+json" {
 		t.Fatalf("content type = %q, want application/problem+json", got)
+	}
+}
+
+func TestTranslatedOrHTTPUsesGenericTextForUnknownProblemCode(t *testing.T) {
+	for _, part := range []string{"title", "detail"} {
+		got := translatedOrHTTP("en", "UNKNOWN_CODE", part)
+		if strings.HasPrefix(got, "error.UNKNOWN_CODE.") || got == "" {
+			t.Errorf("translatedOrHTTP(%q) = %q, expected generic text", part, got)
+		}
 	}
 }

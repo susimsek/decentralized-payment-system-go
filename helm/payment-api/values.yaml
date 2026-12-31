@@ -2,7 +2,7 @@ replicaCount: 1
 revisionHistoryLimit: 10
 terminationGracePeriodSeconds: 30
 image:
-  repository: decentralized-payment-system-go
+  repository: suayb/decentralized-payment-system-go
   pullPolicy: IfNotPresent
   tag: latest
 imagePullSecrets: []

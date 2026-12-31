@@ -2,9 +2,9 @@
 
 ## Current status
 
-The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL persistence and migration, non-custodial native-transfer validation, receipt reconciliation, RFC 9457/localized errors, OTLP telemetry, k6 intent workload, CI, Compose, and Helm. Code is buildable and focused service/controller tests are present.
+The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL persistence and migration, non-custodial native-transfer validation, receipt reconciliation, RFC 9457/localized errors, OTLP telemetry, k6 intent workload, CI, Compose, and Helm. The local unit suite passes at 92.3% coverage, including `cmd/payment-api/main.go`, using mocks and fakes only; it does not start PostgreSQL or EVM services.
 
-The project has not been connected to a disposable PostgreSQL/local-EVM stack for end-to-end verification. No public-network transaction or load benchmark has been run. SonarCloud project provisioning and Docker execution are also unverified locally.
+The SonarCloud project is provisioned and its latest published analysis is still the old baseline (19% coverage, 6 vulnerabilities, and 10 code smells). Local changes target at least 90% Sonar coverage with zero open findings; confirm that outcome after the next main analysis. Docker Hub publishing is configured in CI but its credentials and first published repository are not verified from this workspace. No public-network transaction or load benchmark has been run.
 
 ## Product and API
 
@@ -18,20 +18,21 @@ The project has not been connected to a disposable PostgreSQL/local-EVM stack fo
 - [ ] Add payment-intent expiry and verify expiry before transaction attachment.
 - [ ] Define merchant/user-scoped authentication and authorization beyond the MVP service API key.
 - [x] Add focused tests for idempotency, input validation, transaction attachment, reconciliation, and localized Problem Details.
-- [ ] Add disposable PostgreSQL and local-EVM integration tests for SQL constraints, concurrent attachment, receipts, and reorgs.
+- [x] Cover application code to at least 90% with in-memory fakes and mocks, including `cmd/payment-api/main.go`; exclude only the k6 workload script from Sonar coverage; do not add integration tests.
 - [ ] Verify generated OpenAPI responses and all route/status/media-type behavior against a running service.
 
 ## Quality and operations
 
 - [x] Add formatting, Go tests with coverage, `go vet`, pinned golangci-lint, and SonarCloud quality-gate workflow configuration.
-- [ ] Provision the SonarCloud project and verify its first quality-gate/coverage result.
+- [x] Provision the SonarCloud project and verify its first quality-gate result.
+- [ ] Confirm the fresh main SonarCloud analysis reports at least 90% coverage and zero open issues.
 - [x] Add OTLP traces, metrics, and logs, Fiber instrumentation, payment reconciliation metrics, and API/k6 dashboards.
 - [ ] Verify live telemetry delivery and dashboards against a running local LGTM stack.
 - [x] Add `.env.example`, versioned SQL migration, and local run/migration scripts without database reset behavior.
 - [x] Add a minimal non-root container and multi-architecture CI build/configuration checks.
-- [ ] Run the container against disposable PostgreSQL and local EVM dependencies; Docker is not available in the current local environment.
+- [ ] Verify the image build and smoke check in CI; automated tests remain unit-only and do not start database or EVM services.
 - [x] Add optional Compose profiles for PostgreSQL, exporter, LGTM, API, and k6.
-- [ ] Run the complete Compose stack locally and verify readiness/telemetry end to end.
+- [ ] Manually verify Compose readiness and telemetry when local operational validation is requested; do not add an integration-test suite.
 - [x] Add Helm values, secret references, probes, resources, autoscaling/ingress options, and packaged optional k6 Job.
 - [x] Validate Helm lint and rendered default/k6/ingress/HPA configurations.
 - [ ] Verify the chart on a disposable Kubernetes cluster and configure persistent k6 result storage if needed.
@@ -42,4 +43,4 @@ The project has not been connected to a disposable PostgreSQL/local-EVM stack fo
 - [x] Keep the current k6 journey explicitly separate from transaction submission and chain finality.
 - [ ] Add a local-EVM transaction-attachment workload with a safe pool of unique matching transaction fixtures.
 - [ ] Run a requested benchmark and publish results only with complete environment, workload, resource, and fixture metadata.
-- [ ] Configure registry/repository identity and release publishing only when the project is ready for a public release.
+- [ ] Confirm Docker Hub credentials and create the public image repository before the first CI publish.

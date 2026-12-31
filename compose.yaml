@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-payment_dev}
       POSTGRES_USER: ${POSTGRES_USER:-payment}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment-dev-only}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
       - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:5432:5432"
     volumes:
@@ -25,7 +25,7 @@ services:
     image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     environment:
       DATA_SOURCE_USER: ${POSTGRES_USER:-payment}
-      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:-payment-dev-only}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     command:
       - --datasource.uri=postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
       - --web.listen-address=:9187
@@ -64,7 +64,7 @@ services:
       dockerfile: Dockerfile
     environment:
       PORT: "8080"
-      DATABASE_URL: postgres://${POSTGRES_USER:-payment}:${POSTGRES_PASSWORD:-payment-dev-only}@postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
+      DATABASE_URL: postgres://${POSTGRES_USER:-payment}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
       EVM_RPC_URL: ${EVM_RPC_URL:-http://host.docker.internal:8545}
       EVM_CHAIN_ID: ${EVM_CHAIN_ID:-31337}
       EVM_CONFIRMATIONS: ${EVM_CONFIRMATIONS:-2}

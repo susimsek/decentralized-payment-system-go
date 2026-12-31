@@ -28,6 +28,7 @@ The project also provides a repeatable performance and operations environment fo
 - JSON uses camelCase; API timestamps are UTC RFC 3339 values. OpenAPI is generated from typed Huma operations and matches observable HTTP behavior.
 - PostgreSQL changes use versioned SQL migrations and constraints. The application never auto-migrates, resets, or seeds payment records.
 - CI runs formatting, Go tests with coverage, static analysis, SonarCloud quality gate, container build/smoke checks, and Helm lint/render checks.
+- Sonar coverage is at least 90% for application code; only the k6 workload script, which Go tests do not measure, is excluded. The API startup path remains covered. SonarCloud reports zero open bugs, vulnerabilities, code smells, and security hotspots. Automated tests do not use integration services.
 - Application and k6 telemetry use OTLP with bounded labels. Readiness checks required dependencies; liveness does not depend on them.
 - k6 results include offered arrival rate, completed journeys, request and journey latency percentiles, errors, dropped iterations, service/database/generator limits, chain fixture, and run metadata.
 

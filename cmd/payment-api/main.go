@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XSAM/otelsql"
+	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/config"
 	"github.com/susimsek/decentralized-payment-system-go/internal/controller"
@@ -34,14 +36,67 @@ func main() {
 }
 
 func run() error {
+	return runWith(defaultStartupDependencies())
+}
+
+type applicationChain interface {
+	service.Chain
+	Ready(context.Context) error
+	Close()
+}
+
+type startupDependencies struct {
+	loadSettings   func() (config.Settings, error)
+	startTelemetry func(context.Context) (func(context.Context) error, error)
+	openDatabase   func(config.Settings) (*gorm.DB, *sql.DB, error)
+	dialChain      func(context.Context, config.Settings) (applicationChain, error)
+	signalContext  func(context.Context) (context.Context, func())
+	listen         func(*fiber.App, string) error
+	shutdown       func(*fiber.App, context.Context) error
+}
+
+func defaultStartupDependencies() startupDependencies {
+	return startupDependencies{
+		loadSettings: config.Load, startTelemetry: telemetry.Start, openDatabase: openDatabase,
+		dialChain: func(ctx context.Context, settings config.Settings) (applicationChain, error) {
+			return chain.Dial(ctx, settings.EVMRPCURL, settings.EVMChainID, settings.RPCTimeout)
+		},
+		signalContext: func(parent context.Context) (context.Context, func()) {
+			return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+		},
+		listen:   func(app *fiber.App, address string) error { return app.Listen(address) },
+		shutdown: func(app *fiber.App, ctx context.Context) error { return app.ShutdownWithContext(ctx) },
+	}
+}
+
+func openDatabase(settings config.Settings) (*gorm.DB, *sql.DB, error) {
+	sqlDB, err := otelsql.Open("pgx", settings.DatabaseURL, otelsql.WithAttributes(semconv.DBSystemNamePostgreSQL))
+	if err != nil {
+		return nil, nil, fmt.Errorf("open instrumented PostgreSQL connection: %w", err)
+	}
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent), TranslateError: true,
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, nil, fmt.Errorf("open GORM PostgreSQL connection: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(settings.DBMaxOpenConns)
+	sqlDB.SetMaxIdleConns(settings.DBMaxIdleConns)
+	sqlDB.SetConnMaxLifetime(settings.DBConnMaxLifetime)
+	return db, sqlDB, nil
+}
+
+func runWith(deps startupDependencies) error {
 	started := time.Now()
-	settings, err := config.Load()
+	settings, err := deps.loadSettings()
 	if err != nil {
 		return err
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
-	shutdownTelemetry, err := telemetry.Start(context.Background())
+	shutdownTelemetry, err := deps.startTelemetry(context.Background())
 	if err != nil {
 		return fmt.Errorf("start telemetry: %w", err)
 	}
@@ -54,24 +109,13 @@ func run() error {
 	}()
 	telemetry.RecordApplicationStartedTime(time.Since(started))
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := deps.signalContext(context.Background())
 	defer stop()
 
-	sqlDB, err := otelsql.Open("pgx", settings.DatabaseURL, otelsql.WithAttributes(semconv.DBSystemNamePostgreSQL))
+	db, sqlDB, err := deps.openDatabase(settings)
 	if err != nil {
-		return fmt.Errorf("open instrumented PostgreSQL connection: %w", err)
+		return err
 	}
-	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent), TranslateError: true,
-		DisableAutomaticPing: true,
-	})
-	if err != nil {
-		_ = sqlDB.Close()
-		return fmt.Errorf("open GORM PostgreSQL connection: %w", err)
-	}
-	sqlDB.SetMaxOpenConns(settings.DBMaxOpenConns)
-	sqlDB.SetMaxIdleConns(settings.DBMaxIdleConns)
-	sqlDB.SetConnMaxLifetime(settings.DBConnMaxLifetime)
 	defer func() { _ = sqlDB.Close() }()
 	poolMetrics, err := otelsql.RegisterDBStatsMetrics(sqlDB)
 	if err != nil {
@@ -88,7 +132,7 @@ func run() error {
 		cancelStartup()
 		return fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
-	chainClient, err := chain.Dial(startupCtx, settings.EVMRPCURL, settings.EVMChainID, settings.RPCTimeout)
+	chainClient, err := deps.dialChain(startupCtx, settings)
 	cancelStartup()
 	if err != nil {
 		return err
@@ -120,7 +164,7 @@ func run() error {
 	app := controller.NewServer(payments, settings.APIKey, ready).Handler()
 	listenErr := make(chan error, 1)
 	go func() {
-		if err := app.Listen(":" + settings.Port); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := deps.listen(app, ":"+settings.Port); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			listenErr <- err
 		}
 	}()
@@ -132,7 +176,7 @@ func run() error {
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
-	if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+	if err := deps.shutdown(app, shutdownCtx); err != nil {
 		return fmt.Errorf("shut down HTTP API: %w", err)
 	}
 	return nil
