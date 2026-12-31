@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
@@ -278,7 +279,7 @@ func dependencyStatus(ctx context.Context, err error) int {
 	if dependency.Dependency == "evm_rpc" && timedOut {
 		return http.StatusGatewayTimeout
 	}
-	if dependency.Dependency == "evm_rpc" && errors.Is(err, chain.ErrProviderDisagreement) {
+	if dependency.Dependency == "evm_rpc" && (errors.Is(err, chain.ErrProviderDisagreement) || errors.Is(err, checkpoint.ErrFrozen)) {
 		return http.StatusServiceUnavailable
 	}
 	if dependency.Dependency == "postgresql" && postgresUnavailable(err, timedOut) {

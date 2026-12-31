@@ -1,3 +1,13 @@
+CREATE TABLE chain_checkpoints (
+    chain_id BIGINT PRIMARY KEY CHECK (chain_id > 0),
+    block_number BIGINT NOT NULL DEFAULT 0 CHECK (block_number >= 0),
+    block_hash VARCHAR(66) NOT NULL DEFAULT '',
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    initialized BOOLEAN NOT NULL DEFAULT FALSE,
+    frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    CHECK (NOT initialized OR block_hash ~ '^0x[0-9a-f]{64}$')
+);
+
 CREATE TABLE payments (
     id UUID PRIMARY KEY,
     idempotency_key VARCHAR(128) NOT NULL UNIQUE,

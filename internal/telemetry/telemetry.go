@@ -32,6 +32,7 @@ var (
 	applicationReadyTimeMs   atomic.Int64
 	transitions              metric.Int64Counter
 	reconciliations          metric.Int64Counter
+	checkpointIssues         metric.Int64Counter
 	reconciliationDuration   metric.Float64Histogram
 )
 
@@ -176,6 +177,12 @@ func RecordReconciliation(ctx context.Context, outcome string, duration time.Dur
 	}
 }
 
+func RecordCheckpointIssue(ctx context.Context, outcome string) {
+	if checkpointIssues != nil {
+		checkpointIssues.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+	}
+}
+
 func registerMetrics(provider *sdkmetric.MeterProvider) error {
 	meter := provider.Meter("github.com/susimsek/decentralized-payment-system-go/internal/telemetry")
 	started, err := meter.Int64ObservableGauge("application.started.time", metric.WithDescription("Time taken to start the application."), metric.WithUnit("ms"))
@@ -202,6 +209,10 @@ func registerMetrics(provider *sdkmetric.MeterProvider) error {
 		return err
 	}
 	reconciliations, err = meter.Int64Counter("payment_reconciliations", metric.WithDescription("Payment chain reconciliation outcomes."))
+	if err != nil {
+		return err
+	}
+	checkpointIssues, err = meter.Int64Counter("payment_checkpoint_issues", metric.WithDescription("Finalized checkpoint verification failures."))
 	if err != nil {
 		return err
 	}

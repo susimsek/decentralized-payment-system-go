@@ -50,7 +50,7 @@ type startupDependencies struct {
 	loadSettings   func() (config.Settings, error)
 	startTelemetry func(context.Context) (func(context.Context) error, error)
 	openDatabase   func(config.Settings) (*gorm.DB, *sql.DB, error)
-	dialChain      func(context.Context, config.Settings) (applicationChain, error)
+	dialChain      func(context.Context, config.Settings, *gorm.DB) (applicationChain, error)
 	signalContext  func(context.Context) (context.Context, func())
 	listen         func(*fiber.App, string) error
 	shutdown       func(*fiber.App, context.Context) error
@@ -59,8 +59,8 @@ type startupDependencies struct {
 func defaultStartupDependencies() startupDependencies {
 	return startupDependencies{
 		loadSettings: config.Load, startTelemetry: telemetry.Start, openDatabase: openDatabase,
-		dialChain: func(ctx context.Context, settings config.Settings) (applicationChain, error) {
-			return chain.DialVerified(ctx, settings.EVMRPCURL, settings.EVMVerificationRPCURL, settings.EVMChainID, settings.RPCTimeout)
+		dialChain: func(ctx context.Context, settings config.Settings, db *gorm.DB) (applicationChain, error) {
+			return chain.DialVerified(ctx, settings.EVMRPCURL, settings.EVMVerificationRPCURL, settings.EVMChainID, settings.RPCTimeout, repository.NewCheckpoint(db, settings.EVMChainID))
 		},
 		signalContext: func(parent context.Context) (context.Context, func()) {
 			return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
@@ -134,13 +134,22 @@ func runWith(deps startupDependencies) error {
 		cancelStartup()
 		return diagnostic.Wrap("postgresql", "connect to PostgreSQL", err)
 	}
-	chainClient, err := deps.dialChain(startupCtx, settings)
+	chainClient, err := deps.dialChain(startupCtx, settings, db)
 	cancelStartup()
 	if err != nil {
 		return diagnostic.Wrap("evm_rpc", "connect to EVM RPC", err)
 	}
 	telemetry.RecordApplicationReadyTime(time.Since(started))
 	defer chainClient.Close()
+	checkpointDone := make(chan struct{})
+	go func() {
+		defer close(checkpointDone)
+		worker.NewCheckpointMonitor(chainClient, 10*time.Minute, logger).Run(ctx)
+	}()
+	defer func() {
+		stop()
+		<-checkpointDone
+	}()
 
 	payments := service.NewPayments(repository.NewPayments(db), chainClient, settings.EVMChainID, settings.Confirmations)
 	idempotencyService := service.NewIdempotency(repository.NewIdempotency(db))

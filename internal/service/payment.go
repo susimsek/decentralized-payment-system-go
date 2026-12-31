@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
@@ -40,12 +41,12 @@ type PaymentStore interface {
 	ByIdempotencyKey(context.Context, string) (entity.Payment, error)
 	AttachTransaction(context.Context, uuid.UUID, string) error
 	ReconciliationBatch(context.Context, int) ([]entity.Payment, error)
-	SetChainState(context.Context, entity.Payment, string, string, string, bool) (bool, error)
+	SetChainState(context.Context, entity.Payment, string, string, string, bool, *checkpoint.State) (bool, error)
 }
 
 type Chain interface {
 	VerifyTransfer(context.Context, string, string, string, string) error
-	Reconcile(context.Context, string, uint64) (string, string, string, error)
+	Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error)
 }
 
 type Payments struct {
@@ -187,6 +188,9 @@ func (s *Payments) verifyTransfer(ctx context.Context, payment entity.Payment, t
 	case errors.Is(err, chain.ErrInvalidTransfer):
 		return &FieldError{Field: "transactionHash", Message: err.Error()}
 	default:
+		if _, ok := errors.AsType[*diagnostic.Error](err); ok {
+			return err
+		}
 		return diagnostic.Wrap("evm_rpc", "verify payment transaction", err)
 	}
 }
@@ -228,9 +232,12 @@ func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment)
 		return nil
 	}
 	started := time.Now()
-	status, blockHash, reason, err := s.chain.Reconcile(ctx, *payment.TransactionHash, s.confirmations)
+	status, blockHash, reason, anchor, err := s.chain.Reconcile(ctx, *payment.TransactionHash, s.confirmations)
 	if err != nil {
 		return s.handleReconcileError(ctx, payment, err, started)
+	}
+	if anchor == nil {
+		return diagnostic.Wrap("evm_rpc", "missing checkpoint evidence", checkpoint.ErrConcurrent)
 	}
 	if s.receiptBlockChanged(payment, blockHash) {
 		if status == entity.PaymentSubmitted {
@@ -242,7 +249,7 @@ func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment)
 		return s.deferReconciliation(ctx, payment, "receipt_unresolved", started)
 	}
 	finalityVerified := status == entity.PaymentConfirmed || status == entity.PaymentFailed
-	applied, err := s.store.SetChainState(ctx, payment, status, blockHash, reason, finalityVerified)
+	applied, err := s.store.SetChainState(ctx, payment, status, blockHash, reason, finalityVerified, anchor)
 	if err != nil {
 		telemetry.RecordReconciliation(ctx, "persistence_error", time.Since(started))
 		return diagnostic.Wrap("postgresql", "update reconciled payment state", err)
@@ -258,6 +265,15 @@ func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment)
 }
 
 func (s *Payments) handleReconcileError(ctx context.Context, payment entity.Payment, reconcileErr error, started time.Time) error {
+	if _, ok := errors.AsType[*diagnostic.Error](reconcileErr); ok {
+		return reconcileErr
+	}
+	if errors.Is(reconcileErr, checkpoint.ErrFrozen) {
+		return s.deferReconciliation(ctx, payment, "checkpoint_frozen", started)
+	}
+	if errors.Is(reconcileErr, checkpoint.ErrStale) || errors.Is(reconcileErr, checkpoint.ErrConcurrent) {
+		return s.deferReconciliation(ctx, payment, "checkpoint_stale", started)
+	}
 	if errors.Is(reconcileErr, chain.ErrProviderDisagreement) {
 		return s.deferReconciliation(ctx, payment, "provider_disagreement", started)
 	}
@@ -267,7 +283,7 @@ func (s *Payments) handleReconcileError(ctx context.Context, payment entity.Paym
 	if errors.Is(reconcileErr, chain.ErrReceiptUncertain) {
 		return s.deferReconciliation(ctx, payment, "receipt_unresolved", started)
 	}
-	if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), "rpc_retry", payment.FinalityVerified); err != nil {
+	if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), "rpc_retry", payment.FinalityVerified, nil); err != nil {
 		telemetry.RecordReconciliation(ctx, "rpc_error", time.Since(started))
 		return errors.Join(diagnostic.Wrap("evm_rpc", "reconcile chain receipt", reconcileErr), diagnostic.Wrap("postgresql", "update reconciliation check time", err))
 	}
@@ -276,7 +292,7 @@ func (s *Payments) handleReconcileError(ctx context.Context, payment entity.Paym
 }
 
 func (s *Payments) deferReconciliation(ctx context.Context, payment entity.Payment, reason string, started time.Time) error {
-	if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), reason, payment.FinalityVerified); err != nil {
+	if _, err := s.store.SetChainState(ctx, payment, payment.Status, repositoryValue(payment.ReceiptBlockHash), reason, payment.FinalityVerified, nil); err != nil {
 		telemetry.RecordReconciliation(ctx, reason, time.Since(started))
 		return diagnostic.Wrap("postgresql", "update reconciliation check time", err)
 	}

@@ -131,7 +131,10 @@ func TestDialVerifiedRequiresTwoMatchingProviders(t *testing.T) {
 		return httpServer.URL
 	}
 	first, second, wrong := newEndpoint(31337), newEndpoint(31337), newEndpoint(1)
-	client, err := DialVerified(context.Background(), first, second, 31337, time.Second)
+	if _, err := DialVerified(context.Background(), first, second, 31337, time.Second, nil); err == nil {
+		t.Fatal("DialVerified() accepted a missing checkpoint store")
+	}
+	client, err := DialVerified(context.Background(), first, second, 31337, time.Second, &memoryCheckpoints{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +146,7 @@ func TestDialVerifiedRequiresTwoMatchingProviders(t *testing.T) {
 		{"wrong second chain", first, wrong},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := DialVerified(context.Background(), tc.first, tc.second, 31337, time.Second); err == nil {
+			if _, err := DialVerified(context.Background(), tc.first, tc.second, 31337, time.Second, &memoryCheckpoints{}); err == nil {
 				t.Fatal("DialVerified() unexpectedly succeeded")
 			}
 		})

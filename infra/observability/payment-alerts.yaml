@@ -1,6 +1,13 @@
 groups:
   - name: payment-chain-verification
     rules:
+      - alert: PaymentFinalizedCheckpointFrozen
+        expr: sum(increase(payment_checkpoint_issues_total{service_name="decentralized-payment-api",outcome="frozen"}[15m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Finalized checkpoint is frozen
+          description: Conflicting finalized chain evidence requires operator investigation.
       - alert: PaymentRPCProviderDisagreement
         expr: sum(increase(payment_reconciliations_total{service_name="decentralized-payment-api",outcome="provider_disagreement"}[5m])) > 0
         labels:

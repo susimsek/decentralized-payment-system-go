@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"gorm.io/gorm"
 )
@@ -135,7 +136,7 @@ func (s *paymentStore) ReconciliationBatch(context.Context, int) ([]entity.Payme
 	return payments, nil
 }
 
-func (s *paymentStore) SetChainState(_ context.Context, expected entity.Payment, status, blockHash, _ string, finalized bool) (bool, error) {
+func (s *paymentStore) SetChainState(_ context.Context, expected entity.Payment, status, blockHash, _ string, finalized bool, _ *checkpoint.State) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.setErr != nil {
@@ -177,8 +178,8 @@ func (c *chainClient) VerifyTransfer(context.Context, string, string, string, st
 	return c.verifyErr
 }
 
-func (c *chainClient) Reconcile(context.Context, string, uint64) (string, string, string, error) {
-	return c.status, c.blockHash, c.reason, c.reconcileErr
+func (c *chainClient) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
+	return c.status, c.blockHash, c.reason, &checkpoint.State{Initialized: true}, c.reconcileErr
 }
 
 type delayedChain struct {
@@ -193,10 +194,10 @@ func (*delayedChain) VerifyTransfer(context.Context, string, string, string, str
 	return nil
 }
 
-func (c *delayedChain) Reconcile(context.Context, string, uint64) (string, string, string, error) {
+func (c *delayedChain) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
 	close(c.started)
 	<-c.resume
-	return c.status, c.block, "old observation", c.err
+	return c.status, c.block, "old observation", &checkpoint.State{Initialized: true}, c.err
 }
 
 func TestReconcileDiscardsLateWorkerResults(t *testing.T) {
@@ -450,6 +451,9 @@ func TestReconcilePreservesStateForUnresolvedReceipts(t *testing.T) {
 		{"providers disagree", entity.PaymentSubmitted, "", "", chain.ErrProviderDisagreement},
 		{"providers disagree on confirmed payment", entity.PaymentConfirmed, "", "", chain.ErrProviderDisagreement},
 		{"providers disagree on failed payment", entity.PaymentFailed, "", "", chain.ErrProviderDisagreement},
+		{"checkpoint frozen", entity.PaymentSubmitted, "", "", checkpoint.ErrFrozen},
+		{"checkpoint head stale", entity.PaymentSubmitted, "", "", checkpoint.ErrStale},
+		{"checkpoint concurrently changed", entity.PaymentSubmitted, "", "", checkpoint.ErrConcurrent},
 		{"lagging confirmations", entity.PaymentConfirmed, entity.PaymentSubmitted, "block", nil},
 		{"contradictory receipt", entity.PaymentFailed, entity.PaymentConfirmed, "block", nil},
 	} {

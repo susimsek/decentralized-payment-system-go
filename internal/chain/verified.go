@@ -10,6 +10,7 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 )
 
 type verifiedProvider interface {
@@ -25,11 +26,17 @@ type verifiedProvider interface {
 var ErrProviderDisagreement = errors.New("EVM providers disagree")
 
 // Verified requires both configured providers to agree before advancing payment state.
-type Verified struct{ primary, verification verifiedProvider }
+type Verified struct {
+	primary, verification verifiedProvider
+	checkpoints           checkpoint.Store
+}
 
-func DialVerified(ctx context.Context, primaryURL, verificationURL string, chainID uint64, timeout time.Duration) (*Verified, error) {
+func DialVerified(ctx context.Context, primaryURL, verificationURL string, chainID uint64, timeout time.Duration, checkpoints checkpoint.Store) (*Verified, error) {
 	if primaryURL == "" || verificationURL == "" || primaryURL == verificationURL {
 		return nil, errors.New("two distinct EVM RPC endpoints are required")
+	}
+	if checkpoints == nil {
+		return nil, errors.New("checkpoint store is required")
 	}
 	primary, err := Dial(ctx, primaryURL, chainID, timeout)
 	if err != nil {
@@ -40,12 +47,19 @@ func DialVerified(ctx context.Context, primaryURL, verificationURL string, chain
 		primary.Close()
 		return nil, fmt.Errorf("connect verification RPC: %w", err)
 	}
-	return &Verified{primary: primary, verification: verification}, nil
+	return &Verified{primary: primary, verification: verification, checkpoints: checkpoints}, nil
 }
 
 func (v *Verified) Close() { v.primary.Close(); v.verification.Close() }
 
 func (v *Verified) Ready(ctx context.Context) error {
+	state, err := v.loadCheckpoint(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Frozen {
+		return checkpoint.ErrFrozen
+	}
 	if err := v.primary.Ready(ctx); err != nil {
 		return err
 	}
@@ -54,16 +68,24 @@ func (v *Verified) Ready(ctx context.Context) error {
 	}
 	first, err := v.primary.finalizedHead(ctx)
 	if err != nil {
-		return err
+		return v.freezeOnFinalityConflict(ctx, err)
 	}
 	second, err := v.verification.finalizedHead(ctx)
 	if err != nil {
-		return err
+		return v.freezeOnFinalityConflict(ctx, err)
 	}
-	return v.checkCheckpoint(ctx, min(first, second))
+	_, err = v.advanceCheckpoint(ctx, first, second)
+	return err
 }
 
 func (v *Verified) VerifyTransfer(ctx context.Context, hash, payer, recipient, amount string) error {
+	state, err := v.loadCheckpoint(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Frozen {
+		return checkpoint.ErrFrozen
+	}
 	first := v.primary.VerifyTransfer(ctx, hash, payer, recipient, amount)
 	second := v.verification.VerifyTransfer(ctx, hash, payer, recipient, amount)
 	if first == nil && second == nil {
@@ -84,13 +106,20 @@ func (v *Verified) VerifyTransfer(ctx context.Context, hash, payer, recipient, a
 	return ErrProviderDisagreement
 }
 
-func (v *Verified) Reconcile(ctx context.Context, hash string, confirmations uint64) (string, string, string, error) {
+func (v *Verified) Reconcile(ctx context.Context, hash string, confirmations uint64) (string, string, string, *checkpoint.State, error) {
+	state, err := v.loadCheckpoint(ctx)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if state.Frozen {
+		return "", "", "", nil, checkpoint.ErrFrozen
+	}
 	observation, err := v.agreeReceipts(ctx, hash, confirmations)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	if observation.status == "submitted" {
-		return observation.status, observation.evidence.blockHash.Hex(), observation.reason, nil
+		return observation.status, observation.evidence.blockHash.Hex(), observation.reason, &state, nil
 	}
 	return v.verifyFinality(ctx, hash, observation)
 }
@@ -119,52 +148,37 @@ func (v *Verified) agreeReceipts(ctx context.Context, hash string, confirmations
 	return first, nil
 }
 
-func (v *Verified) verifyFinality(ctx context.Context, hash string, initial receiptObservation) (string, string, string, error) {
+func (v *Verified) verifyFinality(ctx context.Context, hash string, initial receiptObservation) (string, string, string, *checkpoint.State, error) {
 	first, firstFinal, err := v.primary.finality(ctx, hash)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, v.freezeOnFinalityConflict(ctx, err)
 	}
 	second, secondFinal, err := v.verification.finality(ctx, hash)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, v.freezeOnFinalityConflict(ctx, err)
 	}
 	if first != initial.evidence || second != initial.evidence {
-		return "", "", "", ErrProviderDisagreement
+		return "", "", "", nil, ErrProviderDisagreement
 	}
-	checkpoint := min(firstFinal, secondFinal)
-	if err := v.checkCheckpoint(ctx, checkpoint); err != nil {
-		return "", "", "", err
+	anchor, err := v.advanceCheckpoint(ctx, firstFinal, secondFinal)
+	if err != nil {
+		return "", "", "", nil, err
 	}
-	if first.blockNumber > checkpoint {
-		return "submitted", first.blockHash.Hex(), "awaiting_finality", nil
+	if first.blockNumber > anchor.Height {
+		return "submitted", first.blockHash.Hex(), "awaiting_finality", &anchor, nil
 	}
 	firstInclusion, err := v.primary.blockHash(ctx, first.blockNumber)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	secondInclusion, err := v.verification.blockHash(ctx, first.blockNumber)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	if firstInclusion != first.blockHash || secondInclusion != firstInclusion {
-		return "", "", "", ErrProviderDisagreement
+		return "", "", "", nil, ErrProviderDisagreement
 	}
-	return initial.status, first.blockHash.Hex(), initial.reason, nil
-}
-
-func (v *Verified) checkCheckpoint(ctx context.Context, number uint64) error {
-	first, err := v.primary.blockHash(ctx, number)
-	if err != nil {
-		return err
-	}
-	second, err := v.verification.blockHash(ctx, number)
-	if err != nil {
-		return err
-	}
-	if first != second {
-		return ErrProviderDisagreement
-	}
-	return nil
+	return initial.status, first.blockHash.Hex(), initial.reason, &anchor, nil
 }
 
 func (c *Client) finality(ctx context.Context, txHash string) (receiptEvidence, uint64, error) {

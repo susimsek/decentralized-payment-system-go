@@ -3,17 +3,45 @@ package chain
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 )
+
+type memoryCheckpoints struct {
+	mu    sync.Mutex
+	state checkpoint.State
+}
+
+func (s *memoryCheckpoints) Load(context.Context) (checkpoint.State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state, nil
+}
+func (s *memoryCheckpoints) CompareAndSet(_ context.Context, old, next checkpoint.State) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Revision != old.Revision || s.state.Frozen {
+		return false, nil
+	}
+	next.Revision++
+	s.state = next
+	return true, nil
+}
+
+func newVerified(a, b *fakeVerifiedProvider) *Verified {
+	return &Verified{primary: a, verification: b, checkpoints: &memoryCheckpoints{state: checkpoint.State{ChainID: 31337}}}
+}
 
 type fakeVerifiedProvider struct {
 	status, block, reason                                         string
 	reconcileErr, verifyErr, readyErr, finalityErr, checkpointErr error
 	blockNumber, finalNumber                                      uint64
 	checkpoint                                                    common.Hash
+	blocks                                                        map[uint64]common.Hash
 	finalEvidence                                                 *receiptEvidence
 	verified, closed                                              bool
 }
@@ -45,6 +73,9 @@ func (p *fakeVerifiedProvider) finalizedHead(context.Context) (uint64, error) {
 	return p.finalNumber, p.finalityErr
 }
 func (p *fakeVerifiedProvider) blockHash(_ context.Context, number uint64) (common.Hash, error) {
+	if hash, ok := p.blocks[number]; ok {
+		return hash, p.checkpointErr
+	}
 	if number == p.blockNumber && p.checkpointErr == nil {
 		return common.HexToHash(p.block), nil
 	}
@@ -72,7 +103,7 @@ func TestVerifiedReconcileRequiresAgreementAndFinality(t *testing.T) {
 		{"provider block disagreement", func(_, b *fakeVerifiedProvider) { b.block = "0xdef" }, "", ErrProviderDisagreement},
 		{"provider reason disagreement", func(_, b *fakeVerifiedProvider) { b.reason = "other" }, "", ErrProviderDisagreement},
 		{"inclusion height disagreement", func(_, b *fakeVerifiedProvider) { b.blockNumber++ }, "", ErrProviderDisagreement},
-		{"checkpoint disagreement", func(_, b *fakeVerifiedProvider) { b.checkpoint = common.HexToHash("0x456") }, "", ErrProviderDisagreement},
+		{"checkpoint disagreement", func(_, b *fakeVerifiedProvider) { b.checkpoint = common.HexToHash("0x456") }, "", checkpoint.ErrFrozen},
 		{"primary unavailable", func(a, _ *fakeVerifiedProvider) { a.reconcileErr = rpcError }, "", rpcError},
 		{"verification unavailable", func(_, b *fakeVerifiedProvider) { b.reconcileErr = rpcError }, "", rpcError},
 		{"one receipt missing", func(_, b *fakeVerifiedProvider) { b.reconcileErr = ErrReceiptNotFound }, "", ErrProviderDisagreement},
@@ -95,7 +126,7 @@ func TestVerifiedReconcileRequiresAgreementAndFinality(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := validProvider(), validProvider()
 			tc.configure(a, b)
-			status, _, _, err := (&Verified{primary: a, verification: b}).Reconcile(context.Background(), "hash", 2)
+			status, _, _, _, err := newVerified(a, b).Reconcile(context.Background(), "hash", 2)
 			if status != tc.wantStatus || !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Reconcile() = %q, %v; want %q, %v", status, err, tc.wantStatus, tc.wantErr)
 			}
@@ -132,7 +163,7 @@ func assertChangedEvidenceRejected(t *testing.T, provider string, mutate func(*r
 	if provider != "primary" {
 		b.finalEvidence = &changed
 	}
-	status, _, _, err := (&Verified{primary: a, verification: b}).Reconcile(context.Background(), "hash", 2)
+	status, _, _, _, err := newVerified(a, b).Reconcile(context.Background(), "hash", 2)
 	if status != "" || !errors.Is(err, ErrProviderDisagreement) {
 		t.Fatalf("changed evidence: status = %q, error = %v", status, err)
 	}
@@ -154,7 +185,7 @@ func TestVerifiedTransferRejectsDisagreementAndPropagatesErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := validProvider(), validProvider()
 			a.verifyErr, b.verifyErr = tc.first, tc.second
-			err := (&Verified{primary: a, verification: b}).VerifyTransfer(context.Background(), "hash", "payer", "recipient", "1")
+			err := newVerified(a, b).VerifyTransfer(context.Background(), "hash", "payer", "recipient", "1")
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("VerifyTransfer() = %v; want %v", err, tc.want)
 			}
@@ -164,7 +195,7 @@ func TestVerifiedTransferRejectsDisagreementAndPropagatesErrors(t *testing.T) {
 
 func TestVerifiedChecksBothProviders(t *testing.T) {
 	a, b := validProvider(), validProvider()
-	v := &Verified{primary: a, verification: b}
+	v := newVerified(a, b)
 	if err := v.Ready(context.Background()); err != nil {
 		t.Fatalf("Ready() = %v", err)
 	}
@@ -190,12 +221,12 @@ func TestVerifiedReadyFailsClosed(t *testing.T) {
 	}{
 		{"primary unavailable", func(a, _ *fakeVerifiedProvider) { a.readyErr = rpcError }, rpcError},
 		{"finality unavailable", func(_, b *fakeVerifiedProvider) { b.finalityErr = rpcError }, rpcError},
-		{"checkpoint mismatch", func(_, b *fakeVerifiedProvider) { b.checkpoint = common.HexToHash("0x456") }, ErrProviderDisagreement},
+		{"checkpoint mismatch", func(_, b *fakeVerifiedProvider) { b.checkpoint = common.HexToHash("0x456") }, checkpoint.ErrFrozen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := validProvider(), validProvider()
 			tc.configure(a, b)
-			if err := (&Verified{primary: a, verification: b}).Ready(context.Background()); !errors.Is(err, tc.want) {
+			if err := newVerified(a, b).Ready(context.Background()); !errors.Is(err, tc.want) {
 				t.Fatalf("Ready() = %v; want %v", err, tc.want)
 			}
 		})

@@ -8,12 +8,21 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+var testAnchor = &checkpoint.State{ChainID: 0, Height: 12, Hash: common.HexToHash("0x123"), Revision: 1, Initialized: true}
+
+func expectCheckpointGuard(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 ORDER BY "chain_checkpoints"\."chain_id" LIMIT \$2.*FOR SHARE`).WithArgs(testAnchor.ChainID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"chain_id", "block_number", "block_hash", "revision", "initialized", "frozen"}).AddRow(testAnchor.ChainID, testAnchor.Height, testAnchor.Hash.Hex(), testAnchor.Revision, true, false))
+}
 
 var paymentColumns = []string{
 	"id", "idempotency_key", "chain_id", "payer_address", "recipient_address", "amount_wei",
@@ -174,20 +183,22 @@ func TestRepositorySetChainStateTouchesUnchangedAndAppendsTransition(t *testing.
 	blockHash := "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	confirmed := entity.Payment{ID: id, Status: entity.PaymentConfirmed, ReceiptBlockHash: &blockHash}
 	mock.ExpectBegin()
+	expectCheckpointGuard(mock)
 	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(confirmed))
 	mock.ExpectExec(`UPDATE "payments" SET "finality_verified"=\$1,"reconciliation_version"=reconciliation_version \+ 1,"updated_at"=CURRENT_TIMESTAMP WHERE "id" = \$2`).WithArgs(true, id).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
-	if applied, err := repository.SetChainState(context.Background(), confirmed, entity.PaymentConfirmed, blockHash, "same_state", true); err != nil || !applied {
+	if applied, err := repository.SetChainState(context.Background(), confirmed, entity.PaymentConfirmed, blockHash, "same_state", true, testAnchor); err != nil || !applied {
 		t.Fatalf("unchanged chain state: %v", err)
 	}
 
 	pending := entity.Payment{ID: id, Status: entity.PaymentPending}
 	mock.ExpectBegin()
+	expectCheckpointGuard(mock)
 	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(pending))
 	mock.ExpectExec(`UPDATE "payments".*"reconciliation_version"=reconciliation_version \+ 1`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
 	mock.ExpectCommit()
-	if applied, err := repository.SetChainState(context.Background(), pending, entity.PaymentConfirmed, blockHash, "confirmation_policy_met", true); err != nil || !applied {
+	if applied, err := repository.SetChainState(context.Background(), pending, entity.PaymentConfirmed, blockHash, "confirmation_policy_met", true, testAnchor); err != nil || !applied {
 		t.Fatalf("chain state transition: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -216,7 +227,7 @@ func TestRepositorySetChainStateRejectsStaleSnapshots(t *testing.T) {
 			mock.ExpectBegin()
 			mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2.*FOR UPDATE`).WithArgs(id, 1).WillReturnRows(paymentRows(current))
 			mock.ExpectCommit()
-			applied, err := repository.SetChainState(context.Background(), expected, entity.PaymentReorged, "", "stale", false)
+			applied, err := repository.SetChainState(context.Background(), expected, entity.PaymentReorged, "", "stale", false, nil)
 			if err != nil || applied {
 				t.Fatalf("stale state applied = %v, error = %v", applied, err)
 			}
@@ -224,6 +235,45 @@ func TestRepositorySetChainStateRejectsStaleSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestRepositoryRejectsChangedOrFrozenCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*checkpoint.State)
+	}{
+		{"frozen after RPC", func(s *checkpoint.State) { s.Frozen = true }},
+		{"advanced revision", func(s *checkpoint.State) { s.Revision++ }},
+		{"changed hash", func(s *checkpoint.State) { s.Hash = common.HexToHash("0x999") }},
+		{"changed height", func(s *checkpoint.State) { s.Height++ }},
+		{"uninitialized", func(s *checkpoint.State) { s.Initialized = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository, mock := mockRepository(t)
+			current := *testAnchor
+			tc.change(&current)
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 ORDER BY "chain_checkpoints"\."chain_id" LIMIT \$2.*FOR SHARE`).WithArgs(testAnchor.ChainID, 1).WillReturnRows(checkpointRows(current))
+			mock.ExpectCommit()
+			applied, err := repository.SetChainState(context.Background(), entity.Payment{ID: uuid.New(), ChainID: testAnchor.ChainID, Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true, testAnchor)
+			if err != nil || applied {
+				t.Fatalf("state update = %v, %v", applied, err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRepositoryRejectsFinalityWithoutCheckpoint(t *testing.T) {
+	repository, mock := mockRepository(t)
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+	_, err := repository.SetChainState(context.Background(), entity.Payment{ID: uuid.New(), Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true, nil)
+	if !errors.Is(err, checkpoint.ErrConcurrent) {
+		t.Fatalf("missing checkpoint = %v", err)
 	}
 }
 
@@ -262,9 +312,10 @@ func TestRepositoryHelpersAndCreateRollback(t *testing.T) {
 
 	repository, mock = mockRepository(t)
 	mock.ExpectBegin()
+	expectCheckpointGuard(mock)
 	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(payment.ID, 1).WillReturnError(sql.ErrNoRows)
 	mock.ExpectRollback()
-	if _, err := repository.SetChainState(context.Background(), payment, entity.PaymentFailed, "", "failed", true); err == nil {
+	if _, err := repository.SetChainState(context.Background(), payment, entity.PaymentFailed, "", "failed", true, testAnchor); err == nil {
 		t.Fatal("SetChainState() succeeded for a missing payment")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -311,13 +362,14 @@ func TestRepositoryTransactionMethodsRollBackOnWriteFailures(t *testing.T) {
 			name: "chain state update failure",
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
+				expectCheckpointGuard(mock)
 				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
 					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentSubmitted}))
 				mock.ExpectExec(`UPDATE "payments"`).WillReturnError(errors.New("write failed"))
 				mock.ExpectRollback()
 			},
 			call: func(repository *Payments) error {
-				_, err := repository.SetChainState(context.Background(), entity.Payment{ID: id, Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true)
+				_, err := repository.SetChainState(context.Background(), entity.Payment{ID: id, Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true, testAnchor)
 				return err
 			},
 		},
@@ -325,6 +377,7 @@ func TestRepositoryTransactionMethodsRollBackOnWriteFailures(t *testing.T) {
 			name: "chain event failure",
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
+				expectCheckpointGuard(mock)
 				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).
 					WillReturnRows(paymentRows(entity.Payment{ID: id, Status: entity.PaymentSubmitted}))
 				mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -332,7 +385,7 @@ func TestRepositoryTransactionMethodsRollBackOnWriteFailures(t *testing.T) {
 				mock.ExpectRollback()
 			},
 			call: func(repository *Payments) error {
-				_, err := repository.SetChainState(context.Background(), entity.Payment{ID: id, Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true)
+				_, err := repository.SetChainState(context.Background(), entity.Payment{ID: id, Status: entity.PaymentSubmitted}, entity.PaymentConfirmed, "block", "confirmed", true, testAnchor)
 				return err
 			},
 		},

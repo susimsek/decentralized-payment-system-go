@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"gorm.io/gorm"
@@ -123,9 +124,13 @@ func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity
 	return payments, err
 }
 
-func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, status, blockHash, reason string, finalized bool) (bool, error) {
+func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, status, blockHash, reason string, finalized bool, anchor *checkpoint.State) (bool, error) {
 	applied := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		allowed, err := checkpointAllowsUpdate(tx, expected, status, blockHash, finalized, anchor)
+		if err != nil || !allowed {
+			return err
+		}
 		var payment entity.Payment
 		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, expected.ID).Error; err != nil {
 			return err
@@ -133,26 +138,42 @@ func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, s
 		if !sameReconciliationSnapshot(payment, expected) {
 			return nil
 		}
-		updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "finality_verified": finalized}
-		if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {
-			if err := tx.Model(&payment).Updates(updates).Error; err != nil {
-				return err
-			}
-			applied = true
-			return nil
-		}
-		updates["status"] = status
-		updates["receipt_block_hash"] = nullable(blockHash)
-		if err := tx.Model(&payment).Updates(updates).Error; err != nil {
-			return err
-		}
-		if err := tx.Create(&entity.PaymentEvent{PaymentID: expected.ID, FromStatus: payment.Status, ToStatus: status, Reason: reason}).Error; err != nil {
+		if err := writeChainState(tx, payment, status, blockHash, reason, finalized); err != nil {
 			return err
 		}
 		applied = true
 		return nil
 	})
 	return applied && err == nil, err
+}
+
+func checkpointAllowsUpdate(tx *gorm.DB, expected entity.Payment, status, blockHash string, finalized bool, anchor *checkpoint.State) (bool, error) {
+	if anchor == nil {
+		if finalized && (!expected.FinalityVerified || expected.Status != status || value(expected.ReceiptBlockHash) != blockHash) {
+			return false, checkpoint.ErrConcurrent
+		}
+		return true, nil
+	}
+	var current entity.ChainCheckpoint
+	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).First(&current, "chain_id = ?", expected.ChainID).Error; err != nil {
+		return false, err
+	}
+	return !current.Frozen && current.Revision == anchor.Revision && current.ChainID == anchor.ChainID &&
+		current.Initialized == anchor.Initialized && current.BlockNumber == anchor.Height &&
+		(!current.Initialized || current.BlockHash == anchor.Hash.Hex()) && (!finalized || current.Initialized), nil
+}
+
+func writeChainState(tx *gorm.DB, payment entity.Payment, status, blockHash, reason string, finalized bool) error {
+	updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "finality_verified": finalized}
+	if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {
+		return tx.Model(&payment).Updates(updates).Error
+	}
+	updates["status"] = status
+	updates["receipt_block_hash"] = nullable(blockHash)
+	if err := tx.Model(&payment).Updates(updates).Error; err != nil {
+		return err
+	}
+	return tx.Create(&entity.PaymentEvent{PaymentID: payment.ID, FromStatus: payment.Status, ToStatus: status, Reason: reason}).Error
 }
 
 func sameReconciliationSnapshot(current, expected entity.Payment) bool {

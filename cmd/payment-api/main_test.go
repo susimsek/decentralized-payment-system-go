@@ -15,6 +15,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gofiber/fiber/v3"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/config"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"gorm.io/driver/postgres"
@@ -31,8 +32,8 @@ func (*startupChain) VerifyTransfer(context.Context, string, string, string, str
 	return nil
 }
 
-func (*startupChain) Reconcile(context.Context, string, uint64) (string, string, string, error) {
-	return entity.PaymentSubmitted, "", "", nil
+func (*startupChain) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
+	return entity.PaymentSubmitted, "", "", &checkpoint.State{Initialized: true}, nil
 }
 
 func (c *startupChain) Ready(context.Context) error { return c.readyErr }
@@ -96,7 +97,7 @@ func TestRunWithReportsStartupFailures(t *testing.T) {
 			name: "chain dial",
 			configure: func(deps *startupDependencies) {
 				setMockDB(deps, t, nil)
-				deps.dialChain = func(context.Context, config.Settings) (applicationChain, error) {
+				deps.dialChain = func(context.Context, config.Settings, *gorm.DB) (applicationChain, error) {
 					return nil, errors.New("rpc unavailable")
 				}
 			},
@@ -144,7 +145,7 @@ func TestRunWithShutsDownAfterCancellation(t *testing.T) {
 	deps, restoreLogger := testDependencies(t, startupSettings())
 	defer restoreLogger()
 	chainClient := &startupChain{}
-	deps.dialChain = func(context.Context, config.Settings) (applicationChain, error) { return chainClient, nil }
+	deps.dialChain = func(context.Context, config.Settings, *gorm.DB) (applicationChain, error) { return chainClient, nil }
 	var cancel context.CancelFunc
 	deps.signalContext = func(parent context.Context) (context.Context, func()) {
 		ctx, stop := context.WithCancel(parent)
@@ -201,7 +202,9 @@ func testDependencies(t *testing.T, settings config.Settings) (startupDependenci
 		return func(context.Context) error { return nil }, nil
 	}
 	setMockDB(&deps, t, nil)
-	deps.dialChain = func(context.Context, config.Settings) (applicationChain, error) { return &startupChain{}, nil }
+	deps.dialChain = func(context.Context, config.Settings, *gorm.DB) (applicationChain, error) {
+		return &startupChain{}, nil
+	}
 	deps.listen = func(*fiber.App, string) error { return http.ErrServerClosed }
 	return deps, func() {
 		slog.SetDefault(previousLogger)

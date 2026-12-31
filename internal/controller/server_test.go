@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
@@ -88,7 +89,7 @@ func (*controllerStore) ReconciliationBatch(context.Context, int) ([]entity.Paym
 	return nil, nil
 }
 
-func (*controllerStore) SetChainState(context.Context, entity.Payment, string, string, string, bool) (bool, error) {
+func (*controllerStore) SetChainState(context.Context, entity.Payment, string, string, string, bool, *checkpoint.State) (bool, error) {
 	return true, nil
 }
 
@@ -98,8 +99,8 @@ func (c *controllerChain) VerifyTransfer(context.Context, string, string, string
 	return c.err
 }
 
-func (controllerChain) Reconcile(context.Context, string, uint64) (string, string, string, error) {
-	return entity.PaymentSubmitted, "", "", nil
+func (controllerChain) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
+	return entity.PaymentSubmitted, "", "", &checkpoint.State{Initialized: true}, nil
 }
 
 func TestCreateMapsPaymentAndValidationError(t *testing.T) {
@@ -234,6 +235,7 @@ func TestDependencyFailureStatuses(t *testing.T) {
 		{"rpc timeout", "evm_rpc", context.DeadlineExceeded, http.StatusGatewayTimeout},
 		{"rpc network timeout", "evm_rpc", &net.DNSError{IsTimeout: true}, http.StatusGatewayTimeout},
 		{"rpc providers disagree", "evm_rpc", chain.ErrProviderDisagreement, http.StatusServiceUnavailable},
+		{"checkpoint frozen", "evm_rpc", checkpoint.ErrFrozen, http.StatusServiceUnavailable},
 		{"rpc other failure", "evm_rpc", errors.New("provider failure"), http.StatusInternalServerError},
 		{"postgres timeout", "postgresql", context.DeadlineExceeded, http.StatusServiceUnavailable},
 		{"postgres closed connection", "postgresql", driver.ErrBadConn, http.StatusServiceUnavailable},

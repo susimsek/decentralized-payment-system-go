@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 	"gorm.io/gorm"
@@ -34,15 +35,15 @@ func (s *workerStore) ReconciliationBatch(context.Context, int) ([]entity.Paymen
 	}
 	return nil, s.err
 }
-func (s *workerStore) SetChainState(context.Context, entity.Payment, string, string, string, bool) (bool, error) {
+func (s *workerStore) SetChainState(context.Context, entity.Payment, string, string, string, bool, *checkpoint.State) (bool, error) {
 	return true, nil
 }
 
 type workerChain struct{}
 
 func (workerChain) VerifyTransfer(context.Context, string, string, string, string) error { return nil }
-func (workerChain) Reconcile(context.Context, string, uint64) (string, string, string, error) {
-	return entity.PaymentConfirmed, "", "", nil
+func (workerChain) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
+	return entity.PaymentConfirmed, "", "", &checkpoint.State{Initialized: true}, nil
 }
 
 func TestReconcilerRunsImmediatelyAndStopsOnCancellation(t *testing.T) {
