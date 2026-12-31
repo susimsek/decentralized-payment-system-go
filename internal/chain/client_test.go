@@ -153,9 +153,7 @@ func TestVerifyTransferChecksTransactionFacts(t *testing.T) {
 			api := &rpcMock{chainID: new(big.Int).SetUint64(chainID), transaction: tc.transaction, txErr: tc.err}
 			err := dialMock(t, api).VerifyTransfer(context.Background(), validTx.Hash().Hex(), tc.payer.Hex(), tc.recipient.Hex(), tc.amount)
 			if tc.wantMessage != "" {
-				if err == nil || err.Error() != tc.wantMessage {
-					t.Fatalf("VerifyTransfer() error = %v, want %q", err, tc.wantMessage)
-				}
+				assertErrorMessage(t, err, tc.wantMessage)
 				return
 			}
 			if tc.want == nil && err != nil {
@@ -199,9 +197,7 @@ func TestReconcileReceiptOutcomes(t *testing.T) {
 			api := &rpcMock{chainID: chainID, head: tc.head, receipt: tc.receipt, receiptErr: tc.receiptErr, header: tc.header, headerErr: tc.headerErr, blockErr: tc.blockErr}
 			status, gotBlockHash, reason, err := dialMock(t, api).Reconcile(context.Background(), common.Hash{}.Hex(), tc.confirmations)
 			if tc.wantErr != nil {
-				if err == nil || err.Error() != tc.wantErr.Error() {
-					t.Fatalf("Reconcile() error = %v, want %v", err, tc.wantErr)
-				}
+				assertErrorMessage(t, err, tc.wantErr.Error())
 				return
 			}
 			if err != nil || status != tc.wantStatus || reason != tc.wantReason {
@@ -211,5 +207,12 @@ func TestReconcileReceiptOutcomes(t *testing.T) {
 				t.Fatalf("block hash = %q, want %q", gotBlockHash, tc.receipt.BlockHash.Hex())
 			}
 		})
+	}
+}
+
+func assertErrorMessage(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
 	}
 }

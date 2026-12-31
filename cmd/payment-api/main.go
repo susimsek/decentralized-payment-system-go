@@ -174,7 +174,7 @@ func runWith(deps startupDependencies) error {
 	case err := <-listenErr:
 		return fmt.Errorf("serve HTTP API: %w", err)
 	}
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelShutdown()
 	if err := deps.shutdown(app, shutdownCtx); err != nil {
 		return fmt.Errorf("shut down HTTP API: %w", err)
