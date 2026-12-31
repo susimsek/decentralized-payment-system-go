@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +21,11 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("send request: %v", err)
 	}
-	defer response.Body.Close()
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
 
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusUnauthorized)
@@ -45,7 +50,7 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 
 func TestConflictMapsToCommonProblemDetailsCode(t *testing.T) {
 	statusError := mapError(service.ErrConflict)
-	problem, ok := statusError.(*Problem)
+	problem, ok := errors.AsType[*Problem](statusError)
 	if !ok {
 		t.Fatalf("mapped conflict type = %T, want *Problem", statusError)
 	}

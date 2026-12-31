@@ -74,8 +74,7 @@ func (s *Server) Handler() *fiber.App {
 		AppName: "Decentralized Payment API", CaseSensitive: true,
 		ErrorHandler: func(c fiber.Ctx, err error) error {
 			status := http.StatusInternalServerError
-			var fiberError *fiber.Error
-			if errors.As(err, &fiberError) {
+			if fiberError, ok := errors.AsType[*fiber.Error](err); ok {
 				status = fiberError.Code
 			}
 			return writeProblem(c, newProblem(status, ""))
@@ -188,8 +187,7 @@ func mapError(err error) error {
 	case errors.Is(err, service.ErrConflict):
 		return huma.Error409Conflict("")
 	case errors.Is(err, service.ErrInvalid):
-		var fieldError *service.FieldError
-		if errors.As(err, &fieldError) {
+		if fieldError, ok := errors.AsType[*service.FieldError](err); ok {
 			problem := newProblem(http.StatusUnprocessableEntity, "")
 			messageKey := validationMessageKey("INVALID_VALUE", fieldError.Field)
 			problem.Violations = []Violation{{
