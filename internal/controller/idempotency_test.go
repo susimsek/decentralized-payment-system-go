@@ -169,7 +169,7 @@ func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", controllerAPIKey)
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		if key != "" {
 			req.Header.Set(idempotencyHeader, key)
 		}
@@ -198,6 +198,9 @@ func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing
 	replayStatus, replayHeader, replayBody := request("retry-key", body)
 	if replayStatus != firstStatus || string(replayBody) != string(firstBody) || replayHeader.Get("Idempotent-Replayed") != "true" || replayHeader.Get("Location") != firstHeader.Get("Location") {
 		t.Fatalf("replay = %d %s, headers %#v; first = %s", replayStatus, replayBody, replayHeader, firstBody)
+	}
+	if firstHeader.Get("Request-Id") == "" || firstHeader.Get("Request-Id") == replayHeader.Get("Request-Id") || replayHeader.Get("Request-Id") == "" {
+		t.Fatalf("each request needs its own ID: first=%q replay=%q", firstHeader.Get("Request-Id"), replayHeader.Get("Request-Id"))
 	}
 	conflictStatus, _, conflictBody := request("retry-key", strings.Replace(body, `"100"`, `"200"`, 1))
 	if conflictStatus != http.StatusBadRequest || !strings.Contains(string(conflictBody), `"code":"IDEMPOTENCY_ERROR"`) {
@@ -250,7 +253,7 @@ func TestIdempotencyKeyLengthBoundaries(t *testing.T) {
 		body := `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"1"}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", controllerAPIKey)
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		req.Header.Set(idempotencyHeader, tc.key)
 		response, err := app.Test(req)
 		if err != nil {
@@ -336,7 +339,7 @@ func TestIdempotencyTransactionSubmissionReplay(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", controllerAPIKey)
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		req.Header.Set(idempotencyHeader, key)
 		res, err := app.Test(req)
 		if err != nil {
@@ -383,7 +386,7 @@ func TestIdempotencyValidationFailureReleasesKey(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", controllerAPIKey)
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		req.Header.Set(idempotencyHeader, "same-key")
 		res, err := app.Test(req)
 		if err != nil {
@@ -430,7 +433,7 @@ func TestIdempotencyConcurrentRequestReturnsConflict(t *testing.T) {
 	request := func() result {
 		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-API-Key", controllerAPIKey)
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		req.Header.Set(idempotencyHeader, "concurrent-key")
 		res, err := app.Test(req, fiber.TestConfig{Timeout: 0})
 		if err != nil {

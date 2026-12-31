@@ -14,6 +14,13 @@ type Error struct {
 	Cause      error
 }
 
+type requestIDKey struct{}
+
+// WithRequestID associates a server-generated identifier with request diagnostics.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
 func (e *Error) Error() string { return e.Operation + ": " + e.Cause.Error() }
 func (e *Error) Unwrap() error { return e.Cause }
 
@@ -40,5 +47,9 @@ func Log(ctx context.Context, logger *slog.Logger, message string, err error) {
 	} else if errors.Is(err, context.Canceled) {
 		kind = "canceled"
 	}
-	logger.ErrorContext(ctx, message, "dependency", dependency, "operation", operation, "error_kind", kind)
+	attrs := []any{"dependency", dependency, "operation", operation, "error_kind", kind}
+	if id, ok := ctx.Value(requestIDKey{}).(string); ok && id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	logger.ErrorContext(ctx, message, attrs...)
 }

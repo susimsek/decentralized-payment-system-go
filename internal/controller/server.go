@@ -17,15 +17,17 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humafiber"
 	fiberotel "github.com/gofiber/contrib/v3/otel"
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
+	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type DependencyProbe func(context.Context) error
@@ -96,6 +98,18 @@ func (s *Server) Handler() *fiber.App {
 		},
 	})
 	app.Use(fiberotel.New())
+	app.Use(func(c fiber.Ctx) error {
+		c.Request().Header.Del("Request-Id")
+		return c.Next()
+	})
+	app.Use(requestid.New(requestid.Config{Header: "Request-Id", Generator: func() string { return "req_" + uuid.NewString() }}))
+	app.Use(func(c fiber.Ctx) error {
+		id := requestid.FromContext(c)
+		ctx := diagnostic.WithRequestID(c.Context(), id)
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("request.id", id))
+		c.SetContext(ctx)
+		return c.Next()
+	})
 	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
 	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
 		Probe: func(c fiber.Ctx) bool {
@@ -105,7 +119,6 @@ func (s *Server) Handler() *fiber.App {
 		},
 	}))
 	app.Use("/v1", keyauth.New(keyauth.Config{
-		Extractor: extractors.FromHeader("X-API-Key"),
 		Validator: func(_ fiber.Ctx, provided string) (bool, error) {
 			return len(provided) == len(s.apiKey) && subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiKey)) == 1, nil
 		},
@@ -127,6 +140,7 @@ func (s *Server) Handler() *fiber.App {
 			},
 		},
 	}
+	addRequestIDHeader(config.Components.Responses["Problem"])
 	config.Components.Parameters = map[string]*huma.Param{
 		"AcceptLanguage": {
 			Name: "Accept-Language", In: "header", Description: "Error message language; defaults to English.",
@@ -143,7 +157,7 @@ func (s *Server) Handler() *fiber.App {
 		return value, nil
 	})
 	config.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
-		"apiKey": {Type: "apiKey", In: "header", Name: "X-API-Key", Description: "Development service API key."},
+		"bearerAuth": {Type: "http", Scheme: "bearer", Description: "Shared service API key."},
 	}
 	api := humafiber.New(app, config)
 
@@ -151,21 +165,21 @@ func (s *Server) Handler() *fiber.App {
 		OperationID: "createPayment", Method: http.MethodPost, Path: "/v1/payments",
 		Summary: "Create a payment intent", Tags: []string{"Payments"},
 		Description:   "Creates a native-asset payment intent. Amount is expressed in the asset's smallest unit. An optional Idempotency-Key replays the first response for 24 hours; a different request with the same key returns 400 and an in-progress request returns 409.",
-		DefaultStatus: http.StatusCreated, Security: []map[string][]string{{"apiKey": {}}},
+		DefaultStatus: http.StatusCreated, Security: []map[string][]string{{"bearerAuth": {}}},
 		Errors: []int{http.StatusBadRequest, http.StatusConflict, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
 	}, s.create)
 	huma.Register(api, huma.Operation{
 		OperationID: "submitPaymentTransaction", Method: http.MethodPost, Path: "/v1/payments/{id}/transaction",
 		Summary: "Submit a signed transaction hash", Tags: []string{"Payments"},
 		Description: "Associates a client-signed transaction hash after verifying chain, sender, recipient, and amount. An optional Idempotency-Key replays the first response for 24 hours; a different request with the same key returns 400 and an in-progress request returns 409.",
-		Security:    []map[string][]string{{"apiKey": {}}},
+		Security:    []map[string][]string{{"bearerAuth": {}}},
 		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 	}, s.submit)
 	huma.Register(api, huma.Operation{
 		OperationID: "getPayment", Method: http.MethodGet, Path: "/v1/payments/{id}",
 		Summary: "Get a payment", Tags: []string{"Payments"},
 		Description: "Returns the latest persisted payment status. Confirmation updates are made by the chain reconciler.",
-		Security:    []map[string][]string{{"apiKey": {}}},
+		Security:    []map[string][]string{{"bearerAuth": {}}},
 		Errors:      []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized, http.StatusServiceUnavailable},
 	}, s.get)
 	return app

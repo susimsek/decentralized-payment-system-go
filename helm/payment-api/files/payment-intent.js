@@ -56,7 +56,7 @@ export function paymentJourney() {
   const started = Date.now();
   const key = `${RUN_ID}-${__VU}-${__ITER}-${started}`;
   const params = {
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY, 'Idempotency-Key': key },
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${API_KEY}`, 'Idempotency-Key': key },
     tags: { phase: RUN_PHASE },
     timeout: '10s',
   };
@@ -88,7 +88,7 @@ export function paymentJourney() {
     if (!replayOK) return;
 
     const read = http.get(`${BASE_URL}/v1/payments/${paymentID}`, {
-      headers: { 'X-API-Key': API_KEY },
+      headers: { 'Authorization': `Bearer ${API_KEY}` },
       tags: { phase: RUN_PHASE, name: 'GET /v1/payments/{id}' },
       timeout: '10s',
     });

@@ -52,10 +52,28 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 		}
 		// Share only Huma's standard generated response; keep custom responses intact.
 		if _, exists := openapi.Components.Responses[common.name]; !exists {
-			openapi.Components.Responses[common.name] = &huma.Response{Description: common.description, Content: response.Content}
+			shared := &huma.Response{Description: common.description, Content: response.Content}
+			addRequestIDHeader(shared)
+			openapi.Components.Responses[common.name] = shared
 		}
 		operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
 	}
+	addRequestIDHeaders(operation)
+}
+
+func addRequestIDHeaders(operation *huma.Operation) {
+	for _, response := range operation.Responses {
+		if response != nil && response.Ref == "" {
+			addRequestIDHeader(response)
+		}
+	}
+}
+
+func addRequestIDHeader(response *huma.Response) {
+	if response.Headers == nil {
+		response.Headers = make(map[string]*huma.Param)
+	}
+	response.Headers["Request-Id"] = &huma.Param{Description: "Server-generated identifier for this HTTP request.", Schema: &huma.Schema{Type: "string"}}
 }
 
 func addIdempotencyHeaders(operation *huma.Operation) {

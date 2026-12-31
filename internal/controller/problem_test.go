@@ -53,17 +53,22 @@ func TestAPIKeyAuthenticationContract(t *testing.T) {
 	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	app := server.Handler()
 	for _, tc := range []struct {
-		name, key, locale, title string
-		status                   int
+		name, header, value, locale, title, challenge string
+		status                                        int
 	}{
-		{"missing", "", "en", "Unauthorized", http.StatusUnauthorized},
-		{"invalid same length", strings.Repeat("x", len(controllerAPIKey)), "tr", "Kimlik Doğrulaması Gerekli", http.StatusUnauthorized},
-		{"invalid short", "wrong", "en", "Unauthorized", http.StatusUnauthorized},
-		{"valid", controllerAPIKey, "en", "", http.StatusNotFound},
+		{"missing", "", "", "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
+		{"legacy header", "X-API-Key", controllerAPIKey, "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
+		{"wrong scheme", "Authorization", "Basic " + controllerAPIKey, "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
+		{"missing token", "Authorization", "Bearer", "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
+		{"invalid same length", "Authorization", "Bearer " + strings.Repeat("x", len(controllerAPIKey)), "tr", "Kimlik Doğrulaması Gerekli", `Bearer realm="Restricted", error="invalid_token"`, http.StatusUnauthorized},
+		{"invalid short", "Authorization", "Bearer wrong", "en", "Unauthorized", `Bearer realm="Restricted", error="invalid_token"`, http.StatusUnauthorized},
+		{"valid", "Authorization", "Bearer " + controllerAPIKey, "en", "", "", http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
-			request.Header.Set("X-API-Key", tc.key)
+			if tc.header != "" {
+				request.Header.Set(tc.header, tc.value)
+			}
 			request.Header.Set("Accept-Language", tc.locale)
 			response, err := app.Test(request)
 			if err != nil {
@@ -77,7 +82,7 @@ func TestAPIKeyAuthenticationContract(t *testing.T) {
 			if response.StatusCode != tc.status || problem.Status != tc.status {
 				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
 			}
-			if tc.status == http.StatusUnauthorized && (problem.Code != "UNAUTHORIZED" || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" || response.Header.Get("WWW-Authenticate") != `ApiKey realm="Restricted"` || !strings.Contains(response.Header.Get("Vary"), "Accept-Language")) {
+			if tc.status == http.StatusUnauthorized && (problem.Code != "UNAUTHORIZED" || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" || response.Header.Get("WWW-Authenticate") != tc.challenge || !strings.Contains(response.Header.Get("Vary"), "Accept-Language")) {
 				t.Fatalf("authentication response = %#v, headers = %#v", problem, response.Header)
 			}
 		})
@@ -199,7 +204,7 @@ func TestMissingRequiredBodyFieldUsesItsName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 			request.Header.Set("Idempotency-Key", "valid-key")
 			request.Header.Set("Accept-Language", tc.language)
 			response, err := app.Test(request)
@@ -233,7 +238,7 @@ func TestInvalidPathUUIDReturnsValidationError(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 			response, err := app.Test(request)
 			if err != nil {
 				t.Fatal(err)
@@ -265,7 +270,7 @@ func TestMalformedJSONAndInvalidBodyUseDifferentStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 			request.Header.Set("Idempotency-Key", "valid-key")
 			response, err := app.Test(request)
 			if err != nil {
@@ -286,7 +291,7 @@ func TestMalformedJSONAndInvalidBodyUseDifferentStatuses(t *testing.T) {
 func TestValidUnknownUUIDReturnsNotFound(t *testing.T) {
 	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
-	request.Header.Set("X-API-Key", controllerAPIKey)
+	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	response, err := server.Handler().Test(request)
 	if err != nil {
 		t.Fatal(err)

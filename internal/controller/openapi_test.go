@@ -68,6 +68,77 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 	}
 }
 
+func TestOpenAPIDocumentsBearerAPIKey(t *testing.T) {
+	server := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Components struct {
+			SecuritySchemes map[string]struct {
+				Type   string `json:"type"`
+				Scheme string `json:"scheme"`
+			} `json:"securitySchemes"`
+		} `json:"components"`
+		Paths map[string]map[string]struct {
+			Security []map[string][]string `json:"security"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	scheme := doc.Components.SecuritySchemes["bearerAuth"]
+	if scheme.Type != "http" || scheme.Scheme != "bearer" {
+		t.Fatalf("security scheme = %#v", scheme)
+	}
+	for _, route := range []struct{ path, method string }{
+		{"/v1/payments", "post"}, {"/v1/payments/{id}", "get"}, {"/v1/payments/{id}/transaction", "post"},
+	} {
+		security := doc.Paths[route.path][route.method].Security
+		if len(security) != 1 || security[0]["bearerAuth"] == nil {
+			t.Errorf("%s %s security = %#v", route.method, route.path, security)
+		}
+	}
+}
+
+func TestOpenAPIDocumentsRequestIDOnResponses(t *testing.T) {
+	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	type documentedResponse struct {
+		Ref     string                     `json:"$ref"`
+		Headers map[string]json.RawMessage `json:"headers"`
+	}
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]documentedResponse `json:"responses"`
+		} `json:"paths"`
+		Components struct {
+			Responses map[string]documentedResponse `json:"responses"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []struct{ path, method string }{
+		{"/v1/payments", "post"}, {"/v1/payments/{id}", "get"}, {"/v1/payments/{id}/transaction", "post"},
+	} {
+		for code, item := range doc.Paths[route.path][route.method].Responses {
+			if item.Ref != "" {
+				item = doc.Components.Responses[strings.TrimPrefix(item.Ref, "#/components/responses/")]
+			}
+			if len(item.Headers["Request-Id"]) == 0 {
+				t.Errorf("%s %s response %s missing Request-Id", route.method, route.path, code)
+			}
+		}
+	}
+}
+
 func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
@@ -174,7 +245,7 @@ func TestOpenAPIDocumentsLanguageAndValidationExample(t *testing.T) {
 	example := validation.Content["application/problem+json"].Examples["validationError"].Value
 	request := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(`{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"0"}`))
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-API-Key", controllerAPIKey)
+	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	request.Header.Set("Idempotency-Key", "payment-example")
 	actual, err := app.Test(request)
 	if err != nil {
@@ -217,7 +288,7 @@ func assertOtherValidationExamples(t *testing.T, app *fiber.App, doc openAPIDocu
 		example := validation.Content["application/problem+json"].Examples["validationError"].Value
 		request := httptest.NewRequest(strings.ToUpper(tc.method), tc.target, strings.NewReader(tc.body))
 		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("X-API-Key", controllerAPIKey)
+		request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		actual, err := app.Test(request)
 		if err != nil {
 			t.Fatal(err)

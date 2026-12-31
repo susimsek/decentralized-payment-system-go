@@ -68,7 +68,7 @@ set +a
 ./scripts/run-local.sh
 ```
 
-Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and the configured EVM RPC. The API listens on port `8080` by default. API requests require `X-API-Key`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
+Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and the configured EVM RPC. The API listens on port `8080` by default. API requests require `Authorization: Bearer <API_KEY>`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
 
 ## Payment flow
 
@@ -135,7 +135,7 @@ Runtime packages are organized by responsibility under `internal/`: controllers 
 
 ## Observability
 
-The service sends metrics, traces, and logs to the configured OTLP collector. Grafana OTel LGTM is the local stack; the provisioned Go Fiber and k6 dashboards display API, payment, and load telemetry. Metric labels must remain bounded and must not contain payment IDs, addresses, or transaction hashes.
+The service sends metrics, traces, and logs to the configured OTLP collector. Every HTTP response includes a server-generated `Request-Id` that can be used to find request errors in logs and the associated trace; each retry receives a new ID. Grafana OTel LGTM is the local stack; the provisioned Go Fiber and k6 dashboards display API, payment, and load telemetry. Metric labels must remain bounded and must not contain payment IDs, addresses, or transaction hashes.
 
 Read [infra/observability/README.md](infra/observability/README.md) for local setup, dashboard provisioning, and interpretation limits.
 

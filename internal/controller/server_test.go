@@ -20,6 +20,9 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/gorm"
 )
 
@@ -257,7 +260,7 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if authenticated {
-			req.Header.Set("X-API-Key", controllerAPIKey)
+			req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 		}
 		response, err := app.Test(req)
 		if err != nil {
@@ -279,7 +282,7 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 
 	createRequest := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(`{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"100"}`))
 	createRequest.Header.Set("Content-Type", "application/json")
-	createRequest.Header.Set("X-API-Key", controllerAPIKey)
+	createRequest.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	createRequest.Header.Set("Idempotency-Key", "handler-payment-01")
 	created, err := app.Test(createRequest)
 	if err != nil {
@@ -339,7 +342,7 @@ func TestDependencyFailureHTTPResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := NewServer(service.NewPayments(tc.store, tc.chain, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Accept-Language", "tr")
 			response, err := server.Handler().Test(request)
@@ -367,7 +370,7 @@ func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	store := &failingGetStore{controllerStore: newControllerStore(), err: errors.New("postgres://user:" + secret + "@host/database")}
 	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
-	request.Header.Set("X-API-Key", controllerAPIKey)
+	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	response, err := server.Handler().Test(request)
 	if err != nil {
 		t.Fatal(err)
@@ -380,6 +383,9 @@ func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	if response.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status = %d", response.StatusCode)
 	}
+	if id := response.Header.Get("Request-Id"); id == "" || !strings.Contains(output.String(), `"request_id":"`+id+`"`) {
+		t.Fatalf("request ID is missing from response or log: %q, %s", id, output.String())
+	}
 	for _, want := range []string{`"dependency":"postgresql"`, `"operation":"get payment"`, `"error_kind":"failure"`} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("log missing %s: %s", want, output.String())
@@ -387,5 +393,42 @@ func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	}
 	if strings.Contains(output.String(), secret) || strings.Contains(string(body), secret) {
 		t.Fatal("database error leaked in log or response")
+	}
+}
+
+func TestRequestIDIsServerGeneratedAndAttachedToTrace(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() { otel.SetTracerProvider(previous); _ = provider.Shutdown(context.Background()) })
+	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	ids := make(map[string]bool)
+	for _, path := range []string{"/livez", "/v1/payments/00000000-0000-0000-0000-000000000001", "/missing"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Request-Id", "client-supplied")
+		response, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		id := response.Header.Get("Request-Id")
+		if !strings.HasPrefix(id, "req_") || id == "client-supplied" || ids[id] {
+			t.Fatalf("unexpected request ID %q", id)
+		}
+		if _, err := uuid.Parse(strings.TrimPrefix(id, "req_")); err != nil {
+			t.Fatalf("invalid request ID %q: %v", id, err)
+		}
+		ids[id] = true
+	}
+	for _, span := range recorder.Ended() {
+		for _, attr := range span.Attributes() {
+			if string(attr.Key) == "request.id" {
+				delete(ids, attr.Value.AsString())
+			}
+		}
+	}
+	if len(ids) != 0 {
+		t.Fatalf("request IDs missing from spans: %v", ids)
 	}
 }

@@ -124,7 +124,7 @@ These rules define this service's contract and operational expectations. Runtime
 
 ### Authentication and authorization
 
-- All `/v1` operations require the configured service API key in `X-API-Key`; compare secrets without data-dependent early byte comparison, validate startup configuration, and never log the key.
+- All `/v1` operations require the configured service API key in `Authorization: Bearer <API_KEY>`; compare secrets without data-dependent early byte comparison, validate startup configuration, and never log the key.
 - This bootstrap key is a shared service credential, not merchant/user identity or production-grade per-account authorization. Do not treat it as proof that a payer owns a wallet. Keep this limitation explicit until an account/merchant auth contract is selected.
 - Payment access must be scoped to the authenticated merchant/user when the API gains identities. Random UUIDs alone are not authorization. Never weaken ownership checks to simplify load tests.
 - Do not add JWT, passwords, refresh tokens, or role models solely because another project uses them.
@@ -153,6 +153,7 @@ These rules define this service's contract and operational expectations. Runtime
 
 ### Observability
 
+- Generate a fresh server-side `Request-Id` for every HTTP request, return it in the response, include it in request error logs and the request trace span, and document it in OpenAPI. Do not reuse a caller-provided ID or an earlier idempotent response's ID.
 - Export application traces, metrics, and logs over OTLP to the configured Collector. Use consistent service name/environment/version attributes and initialize/shutdown providers explicitly.
 - Preserve W3C trace context across the HTTP and service path. Add spans for database/RPC operations where instrumentation does not already provide them; do not create duplicate spans or duplicate request metrics.
 - Keep metric labels bounded. Do not label metrics with payment IDs, wallet addresses, transaction hashes, idempotency keys, raw URL paths, or provider error text.
