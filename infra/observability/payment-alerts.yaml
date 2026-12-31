@@ -1,0 +1,18 @@
+groups:
+  - name: payment-chain-verification
+    rules:
+      - alert: PaymentRPCProviderDisagreement
+        expr: sum(increase(payment_reconciliations_total{service_name="decentralized-payment-api",outcome="provider_disagreement"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: EVM RPC providers disagree on payment evidence
+          description: Payment reconciliation is retaining the last state until providers agree.
+      - alert: PaymentReceiptUnresolved
+        expr: sum(increase(payment_reconciliations_total{service_name="decentralized-payment-api",outcome=~"receipt_not_found|receipt_unresolved"}[5m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Payment receipts remain unresolved
+          description: Reconciliation has repeatedly observed missing or unverifiable receipts.

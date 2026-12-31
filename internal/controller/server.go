@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
@@ -80,6 +81,7 @@ type PaymentResponse struct {
 	RecipientAddress string    `json:"recipientAddress"`
 	AmountWei        string    `json:"amountWei"`
 	Status           string    `json:"status" enum:"pending,submitted,confirmed,failed,reorged"`
+	Finalized        bool      `json:"finalized" doc:"True when both configured providers verified the receipt at an agreed finalized checkpoint."`
 	TransactionHash  *string   `json:"transactionHash,omitempty"`
 	CreatedAt        time.Time `json:"createdAt" format:"date-time"`
 	UpdatedAt        time.Time `json:"updatedAt" format:"date-time"`
@@ -227,10 +229,14 @@ func (s *Server) get(ctx context.Context, input *PaymentIDInput) (*PaymentOutput
 }
 
 func output(payment entity.Payment, location string) *PaymentOutput {
+	status := payment.Status
+	if !payment.FinalityVerified && (status == entity.PaymentConfirmed || status == entity.PaymentFailed) {
+		status = entity.PaymentSubmitted
+	}
 	return &PaymentOutput{Location: location, Body: PaymentResponse{
 		ID: payment.ID, ChainID: payment.ChainID, PayerAddress: payment.PayerAddress,
 		RecipientAddress: payment.RecipientAddress, AmountWei: payment.AmountWei,
-		Status: payment.Status, TransactionHash: payment.TransactionHash,
+		Status: status, Finalized: payment.FinalityVerified, TransactionHash: payment.TransactionHash,
 		CreatedAt: payment.CreatedAt.UTC(), UpdatedAt: payment.UpdatedAt.UTC(),
 	}}
 }
@@ -271,6 +277,9 @@ func dependencyStatus(ctx context.Context, err error) int {
 	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout())
 	if dependency.Dependency == "evm_rpc" && timedOut {
 		return http.StatusGatewayTimeout
+	}
+	if dependency.Dependency == "evm_rpc" && errors.Is(err, chain.ErrProviderDisagreement) {
+		return http.StatusServiceUnavailable
 	}
 	if dependency.Dependency == "postgresql" && postgresUnavailable(err, timedOut) {
 		return http.StatusServiceUnavailable

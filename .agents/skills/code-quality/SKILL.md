@@ -143,12 +143,12 @@ These rules define this service's contract and operational expectations. Runtime
 
 ### EVM verification and reconciliation
 
-- At startup verify the RPC-reported chain ID matches configuration; readiness must report RPC unavailability with a bounded probe.
+- At startup verify both configured RPC endpoints report the configured chain ID. Readiness checks both endpoints and their agreed finalized checkpoint with a bounded probe.
 - Before attaching a transaction, verify its chain ID, recovered sender, destination, exact native value, and empty calldata. Do not accept a contract call as a native transfer.
-- A successful receipt is not confirmed until its block depth meets configured confirmations. A failed receipt becomes `failed`; an unmined transaction remains `submitted`.
+- Confirm or fail a payment only after both providers agree on receipt evidence, configured confirmation depth, and an agreed finalized checkpoint. An unmined or not-yet-finalized transaction remains `submitted`.
 - Distinguish `ethereum.NotFound` from transport/provider errors. A transient RPC error must not turn a payment into failed or reorged.
-- Persist the receipt block hash. A missing or noncanonical receipt, a lagging chain head, or contradictory evidence is unresolved: retain the last state and retry. Record a reorg when a receipt verified against the provider's canonical header moves to a different block; reconcile its new state on a later pass. A single provider's result is not finality or independent verification.
-- Treat confirmation depth as a chain/environment policy, not universal finality. Keep it explicit in configuration and benchmark metadata.
+- Persist the receipt block hash. A missing or noncanonical receipt, a lagging chain head, or contradictory evidence is unresolved: retain the last state and retry. Do not change a previously finalized state when providers report contradictory evidence; emit a provider-disagreement outcome for operator investigation. Distinct URLs alone do not prove independent operation.
+- Treat confirmation depth and the finalized checkpoint as separate chain/environment policies; confirm provider support and semantics. Keep it explicit in configuration and benchmark metadata.
 - Do not support token transfers until contract address, event matching, token decimals, transfer semantics, and receipt verification are specified and tested.
 
 ### Observability

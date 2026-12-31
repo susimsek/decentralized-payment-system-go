@@ -123,7 +123,7 @@ func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity
 	return payments, err
 }
 
-func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, status, blockHash, reason string) (bool, error) {
+func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, status, blockHash, reason string, finalized bool) (bool, error) {
 	applied := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var payment entity.Payment
@@ -133,7 +133,7 @@ func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, s
 		if !sameReconciliationSnapshot(payment, expected) {
 			return nil
 		}
-		updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP")}
+		updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "finality_verified": finalized}
 		if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {
 			if err := tx.Model(&payment).Updates(updates).Error; err != nil {
 				return err
@@ -156,7 +156,7 @@ func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, s
 }
 
 func sameReconciliationSnapshot(current, expected entity.Payment) bool {
-	return current.ReconciliationVersion == expected.ReconciliationVersion && current.Status == expected.Status &&
+	return current.ReconciliationVersion == expected.ReconciliationVersion && current.FinalityVerified == expected.FinalityVerified && current.Status == expected.Status &&
 		value(current.ReceiptBlockHash) == value(expected.ReceiptBlockHash) && value(current.TransactionHash) == value(expected.TransactionHash)
 }
 

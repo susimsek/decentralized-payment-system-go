@@ -63,6 +63,9 @@ func (c *Client) VerifyTransfer(ctx context.Context, txHash, payer, recipient, a
 		}
 		return fmt.Errorf("read transaction: %w", err)
 	}
+	if tx.Hash() != common.HexToHash(txHash) {
+		return fmt.Errorf("transaction hash does not match requested hash: %w", ErrInvalidTransfer)
+	}
 	if tx.ChainId() == nil || tx.ChainId().Cmp(c.chainID) != 0 {
 		return fmt.Errorf("transaction is for a different chain: %w", ErrInvalidTransfer)
 	}

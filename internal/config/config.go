@@ -8,17 +8,18 @@ import (
 )
 
 type Settings struct {
-	Port              string
-	DatabaseURL       string
-	EVMRPCURL         string
-	EVMChainID        uint64
-	Confirmations     uint64
-	ReconcileInterval time.Duration
-	RPCTimeout        time.Duration
-	DBMaxOpenConns    int
-	DBMaxIdleConns    int
-	DBConnMaxLifetime time.Duration
-	APIKey            string
+	Port                  string
+	DatabaseURL           string
+	EVMRPCURL             string
+	EVMVerificationRPCURL string
+	EVMChainID            uint64
+	Confirmations         uint64
+	ReconcileInterval     time.Duration
+	RPCTimeout            time.Duration
+	DBMaxOpenConns        int
+	DBMaxIdleConns        int
+	DBConnMaxLifetime     time.Duration
+	APIKey                string
 }
 
 func Load() (Settings, error) {
@@ -30,6 +31,10 @@ func Load() (Settings, error) {
 	rpcURL := os.Getenv("EVM_RPC_URL")
 	if rpcURL == "" {
 		return Settings{}, fmt.Errorf("EVM_RPC_URL is required")
+	}
+	verificationRPCURL := os.Getenv("EVM_VERIFICATION_RPC_URL")
+	if verificationRPCURL == "" || verificationRPCURL == rpcURL {
+		return Settings{}, fmt.Errorf("EVM_VERIFICATION_RPC_URL must be set to a distinct endpoint")
 	}
 	chainID, err := positiveUint("EVM_CHAIN_ID", 0)
 	if err != nil {
@@ -67,7 +72,7 @@ func Load() (Settings, error) {
 		return Settings{}, fmt.Errorf("API_KEY must contain at least 32 characters")
 	}
 	return Settings{
-		Port: port, DatabaseURL: databaseURL, EVMRPCURL: rpcURL,
+		Port: port, DatabaseURL: databaseURL, EVMRPCURL: rpcURL, EVMVerificationRPCURL: verificationRPCURL,
 		EVMChainID: chainID, Confirmations: confirmations,
 		ReconcileInterval: interval, RPCTimeout: rpcTimeout, DBMaxOpenConns: dbMaxOpenConns,
 		DBMaxIdleConns: dbMaxIdleConns, DBConnMaxLifetime: dbConnMaxLifetime, APIKey: apiKey,

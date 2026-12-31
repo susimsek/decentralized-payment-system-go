@@ -17,15 +17,16 @@ import (
 )
 
 type rpcMock struct {
-	chainID     *big.Int
-	head        uint64
-	transaction *types.Transaction
-	txErr       error
-	receipt     *types.Receipt
-	receiptErr  error
-	header      *types.Header
-	headerErr   error
-	blockErr    error
+	chainID         *big.Int
+	head            uint64
+	transaction     *types.Transaction
+	txErr           error
+	receipt         *types.Receipt
+	receiptErr      error
+	header          *types.Header
+	finalizedHeader *types.Header
+	headerErr       error
+	blockErr        error
 }
 
 func (m *rpcMock) ChainId(context.Context) (*hexutil.Big, error) {
@@ -60,7 +61,10 @@ func (m *rpcMock) GetTransactionReceipt(context.Context, common.Hash) (json.RawM
 	return json.Marshal(m.receipt)
 }
 
-func (m *rpcMock) GetBlockByNumber(context.Context, string, bool) (*types.Header, error) {
+func (m *rpcMock) GetBlockByNumber(_ context.Context, number string, _ bool) (*types.Header, error) {
+	if number == "finalized" && m.finalizedHeader != nil {
+		return m.finalizedHeader, m.headerErr
+	}
 	return m.header, m.headerErr
 }
 
@@ -115,6 +119,37 @@ func TestDialValidatesConnectionAndConfiguredChain(t *testing.T) {
 	}
 }
 
+func TestDialVerifiedRequiresTwoMatchingProviders(t *testing.T) {
+	newEndpoint := func(chainID int64) string {
+		t.Helper()
+		server := rpc.NewServer()
+		if err := server.RegisterName("eth", &rpcMock{chainID: big.NewInt(chainID)}); err != nil {
+			t.Fatal(err)
+		}
+		httpServer := httptest.NewServer(server)
+		t.Cleanup(httpServer.Close)
+		return httpServer.URL
+	}
+	first, second, wrong := newEndpoint(31337), newEndpoint(31337), newEndpoint(1)
+	client, err := DialVerified(context.Background(), first, second, 31337, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	for _, tc := range []struct{ name, first, second string }{
+		{"same endpoint", first, first},
+		{"missing endpoint", first, ""},
+		{"wrong first chain", wrong, second},
+		{"wrong second chain", first, wrong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DialVerified(context.Background(), tc.first, tc.second, 31337, time.Second); err == nil {
+				t.Fatal("DialVerified() unexpectedly succeeded")
+			}
+		})
+	}
+}
+
 func TestReadyReportsRPCResult(t *testing.T) {
 	api := &rpcMock{chainID: big.NewInt(31337), head: 42}
 	if err := dialMock(t, api).Ready(context.Background()); err != nil {
@@ -123,6 +158,30 @@ func TestReadyReportsRPCResult(t *testing.T) {
 	api.blockErr = errors.New("rpc unavailable")
 	if err := dialMock(t, api).Ready(context.Background()); err == nil {
 		t.Fatal("Ready() succeeded while the RPC was unavailable")
+	}
+}
+
+func TestFinalityChecksReceiptAndCheckpoint(t *testing.T) {
+	block := &types.Header{Number: big.NewInt(10), Time: 1, Difficulty: big.NewInt(1), GasLimit: 30_000_000}
+	txHash := common.HexToHash("0x123")
+	api := &rpcMock{chainID: big.NewInt(31337), header: block, receipt: &types.Receipt{Status: 1, TxHash: txHash, BlockNumber: big.NewInt(10), BlockHash: block.Hash(), Logs: []*types.Log{}}}
+	client := dialMock(t, api)
+	inclusion, finalized, err := client.finality(context.Background(), txHash.Hex(), block.Hash().Hex())
+	if err != nil || inclusion != 10 || finalized != 10 {
+		t.Fatalf("finality() = %d, %d, %v", inclusion, finalized, err)
+	}
+	if got, err := client.blockHash(context.Background(), 10); err != nil || got != block.Hash() {
+		t.Fatalf("blockHash() = %s, %v", got, err)
+	}
+	if _, _, err := client.finality(context.Background(), txHash.Hex(), common.Hash{}.Hex()); !errors.Is(err, ErrReceiptUncertain) {
+		t.Fatalf("mismatched receipt = %v", err)
+	}
+	if _, err := client.blockHash(context.Background(), 11); !errors.Is(err, ErrReceiptUncertain) {
+		t.Fatalf("mismatched checkpoint = %v", err)
+	}
+	api.finalizedHeader = &types.Header{Number: big.NewInt(10), Time: 2, Difficulty: big.NewInt(1), GasLimit: 30_000_000}
+	if _, err := client.finalizedHead(context.Background()); !errors.Is(err, ErrProviderDisagreement) {
+		t.Fatalf("inconsistent finalized header = %v", err)
 	}
 }
 

@@ -55,6 +55,7 @@ services:
     volumes:
       - lgtm-data:/data
       - ./infra/observability/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./infra/observability/payment-alerts.yaml:/otel-lgtm/payment-alerts.yaml:ro
       - ./infra/observability/grafana/provisioning/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/payment.yaml:ro
       - ./infra/observability/grafana/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/payment:ro
     cpus: ${LGTM_CPUS:-2.0}
@@ -68,6 +69,7 @@ services:
       PORT: "8080"
       DATABASE_URL: postgres://${POSTGRES_USER:-payment}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
       EVM_RPC_URL: ${COMPOSE_EVM_RPC_URL:-http://host.docker.internal:8545}
+      EVM_VERIFICATION_RPC_URL: ${COMPOSE_EVM_VERIFICATION_RPC_URL:-http://host.docker.internal:8546}
       EVM_CHAIN_ID: ${EVM_CHAIN_ID:-31337}
       EVM_CONFIRMATIONS: ${EVM_CONFIRMATIONS:-2}
       EVM_RPC_TIMEOUT: ${EVM_RPC_TIMEOUT:-5s}

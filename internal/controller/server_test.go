@@ -28,6 +28,19 @@ import (
 
 const controllerAPIKey = "0123456789abcdef0123456789abcdef"
 
+func TestOutputDoesNotExposeUnverifiedConfirmation(t *testing.T) {
+	payment := entity.Payment{ID: uuid.New(), Status: entity.PaymentConfirmed}
+	response := output(payment, "").Body
+	if response.Status != entity.PaymentSubmitted || response.Finalized {
+		t.Fatalf("unverified response = %#v", response)
+	}
+	payment.FinalityVerified = true
+	response = output(payment, "").Body
+	if response.Status != entity.PaymentConfirmed || !response.Finalized {
+		t.Fatalf("verified response = %#v", response)
+	}
+}
+
 type controllerStore struct {
 	payments map[uuid.UUID]entity.Payment
 	keys     map[string]uuid.UUID
@@ -75,7 +88,7 @@ func (*controllerStore) ReconciliationBatch(context.Context, int) ([]entity.Paym
 	return nil, nil
 }
 
-func (*controllerStore) SetChainState(context.Context, entity.Payment, string, string, string) (bool, error) {
+func (*controllerStore) SetChainState(context.Context, entity.Payment, string, string, string, bool) (bool, error) {
 	return true, nil
 }
 
@@ -220,6 +233,7 @@ func TestDependencyFailureStatuses(t *testing.T) {
 	}{
 		{"rpc timeout", "evm_rpc", context.DeadlineExceeded, http.StatusGatewayTimeout},
 		{"rpc network timeout", "evm_rpc", &net.DNSError{IsTimeout: true}, http.StatusGatewayTimeout},
+		{"rpc providers disagree", "evm_rpc", chain.ErrProviderDisagreement, http.StatusServiceUnavailable},
 		{"rpc other failure", "evm_rpc", errors.New("provider failure"), http.StatusInternalServerError},
 		{"postgres timeout", "postgresql", context.DeadlineExceeded, http.StatusServiceUnavailable},
 		{"postgres closed connection", "postgresql", driver.ErrBadConn, http.StatusServiceUnavailable},

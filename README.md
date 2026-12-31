@@ -38,7 +38,7 @@ A non-custodial Go API for creating and tracking native-asset payments on one co
 For local development and load testing:
 
 - Go `1.27.5`, PostgreSQL `19`, and `psql` for running the API and applying migrations
-- An EVM JSON-RPC endpoint with a chain ID matching `EVM_CHAIN_ID`
+- Two independently operated EVM JSON-RPC endpoints with matching `EVM_CHAIN_ID` and `finalized` block support
 - k6 `2.4.0`, Python `3`, and `curl` _(optional, for local load testing)_
 - Grafana OTel LGTM _(optional, for local observability)_
 - Docker and Docker Compose _(optional, for container deployment)_
@@ -46,19 +46,19 @@ For local development and load testing:
 
 ## Project scope
 
-The first version supports one configured EVM network and native-asset transfers. It stores payment intents, attaches client-signed transaction hashes after checking the transaction, and reconciles receipts against a configurable confirmation depth. It does not build a blockchain or hold keys, funds, or card data.
+The first version supports one configured EVM network and native-asset transfers. It stores payment intents, attaches client-signed transaction hashes after checking the transaction, and reconciles receipts against a configurable confirmation depth and a provider-agreed finalized checkpoint. It does not build a blockchain or hold keys, funds, or card data.
 
 Token contracts, server-side signing/broadcast, swaps, bridges, fiat settlement, and card processing are outside the initial scope. See [GOALS.md](GOALS.md) and [PLANS.md](PLANS.md) for implementation status.
 
 ## Run Locally
 
-Normal local development uses installed PostgreSQL and an EVM JSON-RPC endpoint. Docker is optional.
+Normal local development uses installed PostgreSQL and two independent EVM JSON-RPC endpoints. Docker is optional.
 
 ```sh
 test -f .env || cp .env.example .env
 ```
 
-Create the local database and role if needed, then apply the versioned SQL migration. Set `DATABASE_URL`, `EVM_RPC_URL`, `EVM_CHAIN_ID`, and a random `API_KEY` in `.env`. Start the API:
+Create the local database and role if needed, then apply the versioned SQL migration. Set `DATABASE_URL`, `EVM_RPC_URL`, `EVM_VERIFICATION_RPC_URL`, `EVM_CHAIN_ID`, and a random `API_KEY` in `.env`. Start the API:
 
 ```sh
 set -a
@@ -68,7 +68,7 @@ set +a
 ./scripts/run-local.sh
 ```
 
-Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and the configured EVM RPC. The API listens on port `8080` by default. API requests require `Authorization: Bearer <API_KEY>`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
+Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and both configured EVM RPCs and their finalized checkpoint. The API listens on port `8080` by default. API requests require `Authorization: Bearer <API_KEY>`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
 
 ## Payment flow
 
@@ -78,7 +78,9 @@ Liveness is available at `GET /livez`; readiness at `GET /readyz` checks Postgre
 4. A background reconciler reads the receipt and applies `pending`, `submitted`, `confirmed`, `failed`, or `reorged` state transitions. A transaction is not considered confirmed merely because it was broadcast.
 5. `GET /v1/payments/{id}` returns the latest persisted status.
 
-Missing or unverifiable receipts retain the last observed status and are retried. A verified receipt in a different canonical block records a reorg. This single-provider check does not establish independent agreement or finality, and unresolved receipts may remain unresolved.
+Both providers must agree on receipt evidence and a finalized checkpoint before a payment is confirmed or failed. Missing or unverifiable receipts retain the last observed status and are retried. Contradictory evidence for a previously finalized payment raises a provider-disagreement alert rather than changing state. This demo does not prove transaction replacement or implement Phala Pay’s independent finality watcher; unresolved receipts may remain unresolved. Providers must be independently operated: distinct URLs alone do not establish independence.
+
+Payment responses include `finalized`. Previously confirmed or failed records without verified finality are exposed as `submitted` until reconciliation verifies them. The updated initial PostgreSQL schema contains the finality field; databases created with an older schema must be initialized with the current scripts before running this version.
 
 Amounts are decimal integer strings in the configured asset's smallest unit. Floating-point amounts are not accepted. Transaction hashes are database-unique, and status history is append-only.
 
@@ -147,12 +149,12 @@ The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) def
 
 ## Docker Compose Support
 
-Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. `COMPOSE_EVM_RPC_URL` defaults to `http://host.docker.internal:8545`; set it to an RPC endpoint reachable from the API container. The Compose-specific `COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT` and `COMPOSE_K6_OTEL_HTTP_EXPORTER_ENDPOINT` default to the LGTM service and can be changed for an external collector. These settings are separate from the host endpoints in `.env.example`. Copy `.env.example` to `.env`, replace the example passwords and `API_KEY`, and configure the chain before starting the app profile:
+Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. `COMPOSE_EVM_RPC_URL` and `COMPOSE_EVM_VERIFICATION_RPC_URL` default to ports 8545 and 8546 on `host.docker.internal`; set them to two independent RPC endpoints reachable from the API container. The Compose-specific `COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT` and `COMPOSE_K6_OTEL_HTTP_EXPORTER_ENDPOINT` default to the LGTM service and can be changed for an external collector. These settings are separate from the host endpoints in `.env.example`. Copy `.env.example` to `.env`, replace the example passwords and `API_KEY`, and configure the chain before starting the app profile:
 
 ```sh
 test -f .env || cp .env.example .env
 # Edit .env: set POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD, API_KEY, and EVM_CHAIN_ID.
-# Set COMPOSE_EVM_RPC_URL if the node is not at host.docker.internal:8545.
+# Set both COMPOSE_EVM_RPC_URL and COMPOSE_EVM_VERIFICATION_RPC_URL for the providers.
 docker compose --profile app up -d
 docker compose ps
 ```
@@ -177,7 +179,7 @@ See `compose.yaml` and the local observability guide for resource controls and e
 
 ## Helm
 
-The chart deploys the API and can optionally create a k6 Job. PostgreSQL, an EVM JSON-RPC endpoint, and an OTLP collector are external to the chart and must be reachable from the cluster. The chart does not apply SQL migrations; apply the SQL files in `infra/postgres/migrations/` out of band, for example with `scripts/migrate.sh` using the target database URL, before deploying. Create the chart's referenced Secret in the same Kubernetes namespace as the Helm release; it must contain `database-url`, `evm-rpc-url`, and `api-key`. Keep the env file outside the repository.
+The chart deploys the API and can optionally create a k6 Job. PostgreSQL, two independent EVM JSON-RPC endpoints, and an OTLP collector are external to the chart and must be reachable from the cluster. The chart does not apply SQL migrations; apply the SQL files in `infra/postgres/migrations/` out of band, for example with `scripts/migrate.sh` using the target database URL, before deploying. Create the chart's referenced Secret in the same Kubernetes namespace as the Helm release; it must contain `database-url`, `evm-rpc-url`, `evm-verification-rpc-url`, and `api-key`. Keep the env file outside the repository.
 
 ```sh
 kubectl create namespace payments --dry-run=client -o yaml | kubectl apply -f -
@@ -204,7 +206,7 @@ helm upgrade --install payment-api ./helm/payment-api \
 helm --namespace payments list
 ```
 
-The secret env file uses one `key=value` entry per line for `database-url`, `evm-rpc-url`, and `api-key`. The default rolling update keeps existing replicas available while new ones become ready; adjust `updateStrategy` if needed. Enable the optional k6 Job during install or upgrade with `--set k6.enabled=true`. Its readiness init container image can be changed with `k6.waitImage`. The Job writes summary files to ephemeral pod storage by default; copy them before the Job's pod is removed, or set `k6.existingResultsPVC` to a pre-created claim. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. Set resource limits and telemetry endpoints in chart values for the target cluster. Remove the release with `helm --namespace payments uninstall payment-api`.
+The secret env file uses one `key=value` entry per line for `database-url`, `evm-rpc-url`, `evm-verification-rpc-url`, and `api-key`. The default rolling update keeps existing replicas available while new ones become ready; adjust `updateStrategy` if needed. Enable the optional k6 Job during install or upgrade with `--set k6.enabled=true`. Its readiness init container image can be changed with `k6.waitImage`. The Job writes summary files to ephemeral pod storage by default; copy them before the Job's pod is removed, or set `k6.existingResultsPVC` to a pre-created claim. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. Set resource limits and telemetry endpoints in chart values for the target cluster. Remove the release with `helm --namespace payments uninstall payment-api`.
 
 ## Results
 

@@ -59,6 +59,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret | quote }}
                   key: {{ .Values.secretKeys.evmRPCURL | quote }}
+            - name: EVM_VERIFICATION_RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: {{ .Values.secretKeys.evmVerificationRPCURL | quote }}
             - name: API_KEY
               valueFrom:
                 secretKeyRef:

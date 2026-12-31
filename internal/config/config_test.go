@@ -11,6 +11,7 @@ func setValidEnvironment(t *testing.T) {
 	t.Setenv("PORT", "9090")
 	t.Setenv("DATABASE_URL", "postgres://localhost/payment")
 	t.Setenv("EVM_RPC_URL", "http://localhost:8545")
+	t.Setenv("EVM_VERIFICATION_RPC_URL", "http://localhost:8546")
 	t.Setenv("EVM_CHAIN_ID", "31337")
 	t.Setenv("API_KEY", strings.Repeat("k", 32))
 	for _, name := range []string{"EVM_CONFIRMATIONS", "RECONCILE_INTERVAL", "EVM_RPC_TIMEOUT", "DB_POOL_MAX_CONNS", "DB_POOL_MAX_IDLE_CONNS", "DB_CONN_MAX_LIFETIME"} {
@@ -39,6 +40,7 @@ func TestLoadRejectsMissingRequiredValues(t *testing.T) {
 	for _, tc := range []struct{ name, variable, want string }{
 		{name: "database URL", variable: "DATABASE_URL", want: "DATABASE_URL is required"},
 		{name: "RPC URL", variable: "EVM_RPC_URL", want: "EVM_RPC_URL is required"},
+		{name: "verification RPC URL", variable: "EVM_VERIFICATION_RPC_URL", want: "EVM_VERIFICATION_RPC_URL must be set to a distinct endpoint"},
 		{name: "chain ID", variable: "EVM_CHAIN_ID", want: "EVM_CHAIN_ID is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,6 +50,14 @@ func TestLoadRejectsMissingRequiredValues(t *testing.T) {
 				t.Fatalf("Load() error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsIdenticalRPCEndpoints(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("EVM_VERIFICATION_RPC_URL", "http://localhost:8545")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted identical endpoints")
 	}
 }
 

@@ -25,6 +25,7 @@ existingSecret: payment-api-secrets
 secretKeys:
   databaseURL: database-url
   evmRPCURL: evm-rpc-url
+  evmVerificationRPCURL: evm-verification-rpc-url
   apiKey: api-key
 chain:
   id: "31337"

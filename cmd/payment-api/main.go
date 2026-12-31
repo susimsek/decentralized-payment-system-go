@@ -60,7 +60,7 @@ func defaultStartupDependencies() startupDependencies {
 	return startupDependencies{
 		loadSettings: config.Load, startTelemetry: telemetry.Start, openDatabase: openDatabase,
 		dialChain: func(ctx context.Context, settings config.Settings) (applicationChain, error) {
-			return chain.Dial(ctx, settings.EVMRPCURL, settings.EVMChainID, settings.RPCTimeout)
+			return chain.DialVerified(ctx, settings.EVMRPCURL, settings.EVMVerificationRPCURL, settings.EVMChainID, settings.RPCTimeout)
 		},
 		signalContext: func(parent context.Context) (context.Context, func()) {
 			return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)

@@ -25,6 +25,7 @@ type Payment struct {
 	Status                string    `gorm:"size:16;not null;index"`
 	TransactionHash       *string   `gorm:"size:66;uniqueIndex"`
 	ReceiptBlockHash      *string   `gorm:"size:66"`
+	FinalityVerified      bool      `gorm:"not null;default:false"`
 	ReconciliationVersion int64     `gorm:"not null;default:0"`
 	CreatedAt             time.Time `gorm:"not null"`
 	UpdatedAt             time.Time `gorm:"not null"`

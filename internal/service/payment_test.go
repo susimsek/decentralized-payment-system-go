@@ -135,18 +135,19 @@ func (s *paymentStore) ReconciliationBatch(context.Context, int) ([]entity.Payme
 	return payments, nil
 }
 
-func (s *paymentStore) SetChainState(_ context.Context, expected entity.Payment, status, blockHash, _ string) (bool, error) {
+func (s *paymentStore) SetChainState(_ context.Context, expected entity.Payment, status, blockHash, _ string, finalized bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.setErr != nil {
 		return false, s.setErr
 	}
 	payment := s.payments[expected.ID]
-	if payment.ReconciliationVersion != expected.ReconciliationVersion || payment.Status != expected.Status || repositoryValue(payment.ReceiptBlockHash) != repositoryValue(expected.ReceiptBlockHash) || repositoryValue(payment.TransactionHash) != repositoryValue(expected.TransactionHash) {
+	if payment.ReconciliationVersion != expected.ReconciliationVersion || payment.FinalityVerified != expected.FinalityVerified || payment.Status != expected.Status || repositoryValue(payment.ReceiptBlockHash) != repositoryValue(expected.ReceiptBlockHash) || repositoryValue(payment.TransactionHash) != repositoryValue(expected.TransactionHash) {
 		return false, nil
 	}
 	payment.Status = status
 	payment.ReconciliationVersion++
+	payment.FinalityVerified = finalized
 	if blockHash == "" {
 		payment.ReceiptBlockHash = nil
 	} else {
@@ -401,7 +402,7 @@ func TestReconcileRecordsConfirmation(t *testing.T) {
 		t.Fatalf("reconcile payment: %v", err)
 	}
 	updated := store.payments[payment.ID]
-	if updated.Status != entity.PaymentConfirmed || updated.ReceiptBlockHash == nil || *updated.ReceiptBlockHash != chain.blockHash {
+	if updated.Status != entity.PaymentConfirmed || !updated.FinalityVerified || updated.ReceiptBlockHash == nil || *updated.ReceiptBlockHash != chain.blockHash {
 		t.Fatalf("reconciled payment = %#v, want confirmed with receipt block", updated)
 	}
 }
@@ -432,6 +433,7 @@ func TestReconcilePreservesStateForUnresolvedReceipts(t *testing.T) {
 		{"unverified confirmed receipt", entity.PaymentConfirmed, "", "", chain.ErrReceiptUncertain},
 		{"unverified failed receipt", entity.PaymentFailed, "", "", chain.ErrReceiptUncertain},
 		{"unverified submitted receipt", entity.PaymentSubmitted, "", "", chain.ErrReceiptUncertain},
+		{"providers disagree", entity.PaymentSubmitted, "", "", chain.ErrProviderDisagreement},
 		{"lagging confirmations", entity.PaymentConfirmed, entity.PaymentSubmitted, "block", nil},
 		{"contradictory receipt", entity.PaymentFailed, entity.PaymentConfirmed, "block", nil},
 	} {
@@ -467,6 +469,19 @@ func TestReconcileRecoversWhenReceiptReturns(t *testing.T) {
 	got := store.payments[id]
 	if got.Status != entity.PaymentConfirmed || got.ReceiptBlockHash == nil || *got.ReceiptBlockHash != block {
 		t.Fatalf("payment after receipt returned = %#v", got)
+	}
+}
+
+func TestReconcileVerifiesPreviouslyConfirmedPayment(t *testing.T) {
+	id, txHash, block := uuid.New(), "transaction", "block"
+	store := newPaymentStore()
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &txHash, ReceiptBlockHash: &block}
+	client := &chainClient{status: entity.PaymentConfirmed, blockHash: block}
+	if err := NewPayments(store, client, 31337, 2).Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.payments[id]; !got.FinalityVerified || got.Status != entity.PaymentConfirmed {
+		t.Fatalf("payment not verified: %#v", got)
 	}
 }
 
@@ -636,7 +651,7 @@ func TestReconcileStateChangesAndReorgs(t *testing.T) {
 	application := NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: "new-block", reason: "confirmed"}, 31337, 2)
 	oldHash := "old-block"
 	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash, ReceiptBlockHash: &oldHash}
-	if err := application.Reconcile(context.Background()); err != nil || store.payments[id].Status != entity.PaymentReorged {
+	if err := application.Reconcile(context.Background()); err != nil || store.payments[id].Status != entity.PaymentConfirmed {
 		t.Fatalf("changed receipt block result = %v, payment = %#v", err, store.payments[id])
 	}
 
@@ -675,7 +690,7 @@ func TestReconcileStateChangesAndReorgs(t *testing.T) {
 	application = NewPayments(store, &chainClient{status: entity.PaymentConfirmed, blockHash: "new-block", reason: "confirmed"}, 31337, 2)
 	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash, ReceiptBlockHash: &oldHash}
 	store.setErr = errors.New("database unavailable")
-	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "record receipt block change") {
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "update reconciliation check time") {
 		t.Fatalf("changed receipt block write error = %v", err)
 	}
 
