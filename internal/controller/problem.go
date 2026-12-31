@@ -153,6 +153,29 @@ func requiredBodyField(messageText string) string {
 	return field
 }
 
+func violationForError(err error) Violation {
+	field, messageText := "request", err.Error()
+	var detailer huma.ErrorDetailer
+	if errors.As(err, &detailer) && detailer.ErrorDetail() != nil {
+		detail := detailer.ErrorDetail()
+		messageText = detail.Message
+		field = strings.TrimPrefix(detail.Location, "body.")
+		field = strings.TrimPrefix(field, "header.")
+		field = strings.TrimPrefix(field, "path.")
+		if field == "body" {
+			if missing := requiredBodyField(messageText); missing != "" {
+				field = missing
+			}
+		}
+		if field == "" {
+			field = "request"
+		}
+	}
+	code := validationCode(messageText)
+	key := validationMessageKey(code, field)
+	return Violation{Field: field, Code: code, Message: message.Text("en", key), messageKey: key}
+}
+
 func init() {
 	huma.NewError = func(status int, detail string, errs ...error) huma.StatusError {
 		problem := newProblem(status, detail)
@@ -163,28 +186,7 @@ func init() {
 			if err == nil {
 				continue
 			}
-			field, messageText := "request", err.Error()
-			var detailer huma.ErrorDetailer
-			if errors.As(err, &detailer) && detailer.ErrorDetail() != nil {
-				errorDetail := detailer.ErrorDetail()
-				messageText = errorDetail.Message
-				field = strings.TrimPrefix(errorDetail.Location, "body.")
-				field = strings.TrimPrefix(field, "header.")
-				field = strings.TrimPrefix(field, "path.")
-				if field == "body" {
-					if missing := requiredBodyField(messageText); missing != "" {
-						field = missing
-					}
-				}
-				if field == "" {
-					field = "request"
-				}
-			}
-			code := validationCode(messageText)
-			problem.Violations = append(problem.Violations, Violation{
-				Field: field, Code: code, Message: message.Text("en", validationMessageKey(code, field)),
-				messageKey: validationMessageKey(code, field),
-			})
+			problem.Violations = append(problem.Violations, violationForError(err))
 		}
 		return problem
 	}

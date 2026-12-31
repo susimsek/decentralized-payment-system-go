@@ -238,20 +238,23 @@ func dependencyStatus(ctx context.Context, err error) int {
 	if dependency.Dependency == "evm_rpc" && timedOut {
 		return http.StatusGatewayTimeout
 	}
-	if dependency.Dependency == "postgresql" {
-		var operationError *net.OpError
-		var sqlError interface{ SQLState() string }
-		if timedOut || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &operationError) {
-			return http.StatusServiceUnavailable
-		}
-		if errors.As(err, &sqlError) {
-			state := sqlError.SQLState()
-			if strings.HasPrefix(state, "08") || state == "57P01" || state == "57P02" || state == "57P03" || state == "53300" {
-				return http.StatusServiceUnavailable
-			}
-		}
+	if dependency.Dependency == "postgresql" && postgresUnavailable(err, timedOut) {
+		return http.StatusServiceUnavailable
 	}
 	return http.StatusInternalServerError
+}
+
+func postgresUnavailable(err error, timedOut bool) bool {
+	var operationError *net.OpError
+	if timedOut || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &operationError) {
+		return true
+	}
+	var sqlError interface{ SQLState() string }
+	if !errors.As(err, &sqlError) {
+		return false
+	}
+	state := sqlError.SQLState()
+	return strings.HasPrefix(state, "08") || state == "57P01" || state == "57P02" || state == "57P03" || state == "53300"
 }
 
 func writeProblem(ctx fiber.Ctx, problem *Problem) error {
