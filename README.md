@@ -1,9 +1,9 @@
 # Decentralized Payment System with Go
 
 [![CI](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml/badge.svg)](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml)
-[![Go Fiber Quality Gate](https://img.shields.io/sonar/quality_gate/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Go%20Fiber%20Quality%20Gate)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
-[![Go Fiber Coverage](https://img.shields.io/sonar/coverage/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Go%20Fiber%20Coverage)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
-[![Go Fiber Image Size](https://img.shields.io/docker/image-size/suayb/decentralized-payment-system-go/latest?arch=amd64&label=Go%20Fiber%20Image%20Size)](https://hub.docker.com/r/suayb/decentralized-payment-system-go)
+[![Quality Gate](https://img.shields.io/sonar/quality_gate/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Quality%20Gate)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
+[![Coverage](https://img.shields.io/sonar/coverage/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Coverage)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
+[![Image Size](https://img.shields.io/docker/image-size/suayb/decentralized-payment-system-go/latest?arch=amd64&label=Image%20Size)](https://hub.docker.com/r/suayb/decentralized-payment-system-go)
 [![Grafana](https://img.shields.io/badge/Grafana-Observability-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Fiber](https://img.shields.io/badge/Fiber-3.8.0-00ACD7?logo=go&logoColor=white)](https://gofiber.io/)
@@ -140,7 +140,7 @@ The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) def
 
 ## Docker Compose
 
-Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Both profiles use the EVM RPC endpoint on the host through `host.docker.internal:8545` by default; Compose does not start an EVM node. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set the chain settings before starting the app profile:
+Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. Its default RPC address is `http://host.docker.internal:8545`, but `.env.example` sets an address for running the API on the host. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set `EVM_RPC_URL` to an address reachable from the container and the chain settings before starting the app profile:
 
 ```sh
 test -f .env || cp .env.example .env
