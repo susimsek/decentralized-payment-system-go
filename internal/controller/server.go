@@ -3,17 +3,23 @@ package controller
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humafiber"
 	fiberotel "github.com/gofiber/contrib/v3/otel"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
@@ -91,13 +97,15 @@ func (s *Server) Handler() *fiber.App {
 			return s.ready(ctx) == nil
 		},
 	}))
-	app.Use("/v1", func(c fiber.Ctx) error {
-		provided := c.Get("X-API-Key")
-		if len(provided) != len(s.apiKey) || subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiKey)) != 1 {
+	app.Use("/v1", keyauth.New(keyauth.Config{
+		Extractor: extractors.FromHeader("X-API-Key"),
+		Validator: func(_ fiber.Ctx, provided string) (bool, error) {
+			return len(provided) == len(s.apiKey) && subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiKey)) == 1, nil
+		},
+		ErrorHandler: func(c fiber.Ctx, _ error) error {
 			return writeProblem(c, newProblem(http.StatusUnauthorized, ""))
-		}
-		return c.Next()
-	})
+		},
+	}))
 	config := huma.DefaultConfig("Decentralized Payment API", "0.1.0")
 	config.AllowAdditionalPropertiesByDefault = true
 	config.CreateHooks = nil
@@ -141,14 +149,14 @@ func (s *Server) Handler() *fiber.App {
 		Summary: "Submit a signed transaction hash", Tags: []string{"Payments"},
 		Description: "Associates a client-signed transaction hash after verifying chain, sender, recipient, and amount.",
 		Security:    []map[string][]string{{"apiKey": {}}},
-		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 	}, s.submit)
 	huma.Register(api, huma.Operation{
 		OperationID: "getPayment", Method: http.MethodGet, Path: "/v1/payments/{id}",
 		Summary: "Get a payment", Tags: []string{"Payments"},
 		Description: "Returns the latest persisted payment status. Confirmation updates are made by the chain reconciler.",
 		Security:    []map[string][]string{{"apiKey": {}}},
-		Errors:      []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized},
+		Errors:      []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized, http.StatusServiceUnavailable},
 	}, s.get)
 	return app
 }
@@ -167,7 +175,7 @@ func (s *Server) create(ctx context.Context, input *PaymentInput) (*PaymentOutpu
 func (s *Server) submit(ctx context.Context, input *SubmitInput) (*PaymentOutput, error) {
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, huma.Error400BadRequest("Payment ID must be a UUID.")
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
 	}
 	payment, err := s.payments.Submit(ctx, id, input.Body.TransactionHash)
 	if err != nil {
@@ -179,7 +187,7 @@ func (s *Server) submit(ctx context.Context, input *SubmitInput) (*PaymentOutput
 func (s *Server) get(ctx context.Context, input *PaymentIDInput) (*PaymentOutput, error) {
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, huma.Error400BadRequest("Payment ID must be a UUID.")
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
 	}
 	payment, err := s.payments.Get(ctx, id)
 	if err != nil {
@@ -215,8 +223,35 @@ func mapError(ctx context.Context, err error) error {
 		return huma.Error422UnprocessableEntity("")
 	default:
 		diagnostic.Log(ctx, slog.Default(), "payment request failed", err)
-		return huma.Error503ServiceUnavailable("")
+		status := dependencyStatus(ctx, err)
+		return newProblem(status, "")
 	}
+}
+
+func dependencyStatus(ctx context.Context, err error) int {
+	var dependency *diagnostic.Error
+	if ctx.Err() != nil || !errors.As(err, &dependency) {
+		return http.StatusInternalServerError
+	}
+	var networkError net.Error
+	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout())
+	if dependency.Dependency == "evm_rpc" && timedOut {
+		return http.StatusGatewayTimeout
+	}
+	if dependency.Dependency == "postgresql" {
+		var operationError *net.OpError
+		var sqlError interface{ SQLState() string }
+		if timedOut || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &operationError) {
+			return http.StatusServiceUnavailable
+		}
+		if errors.As(err, &sqlError) {
+			state := sqlError.SQLState()
+			if strings.HasPrefix(state, "08") || state == "57P01" || state == "57P02" || state == "57P03" || state == "53300" {
+				return http.StatusServiceUnavailable
+			}
+		}
+	}
+	return http.StatusInternalServerError
 }
 
 func writeProblem(ctx fiber.Ctx, problem *Problem) error {

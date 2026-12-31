@@ -102,7 +102,7 @@ The application uses these conventions:
 | Persistence | GORM with database constraints for idempotency and transaction uniqueness |
 | Amounts | Positive integer strings in the native asset's smallest unit; PostgreSQL `NUMERIC(78,0)` |
 | Error handling | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`, stable `code`, UTC `timestamp`, optional `violations` |
-| Input validation | 400 malformed request; 422 well-formed invalid fields; 409 state/idempotency conflict |
+| Input validation | 400 malformed JSON or request parsing; 422 invalid body fields or path UUID; 409 state/idempotency conflict |
 | Internationalization | `Accept-Language`: English and Turkish; English fallback |
 | JSON | `camelCase`; absent optional values omitted |
 | Date and time | UTC, [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) `date-time` |

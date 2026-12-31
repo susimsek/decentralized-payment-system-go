@@ -37,6 +37,8 @@
   "error.INTERNAL_ERROR.detail": "The request could not be completed.",
   "error.SERVICE_UNAVAILABLE.title": "Service Unavailable",
   "error.SERVICE_UNAVAILABLE.detail": "The service is currently unavailable.",
+  "error.GATEWAY_TIMEOUT.title": "Gateway Timeout",
+  "error.GATEWAY_TIMEOUT.detail": "A required upstream service did not respond in time.",
   "error.http.title": "HTTP Error",
   "error.http.detail": "The request could not be completed."
 }

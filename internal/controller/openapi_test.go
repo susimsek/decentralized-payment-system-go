@@ -46,8 +46,8 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 		errors                []string
 	}{
 		{"/v1/payments", "post", "201", []string{"400", "401", "409", "422", "503"}},
-		{"/v1/payments/{id}", "get", "200", []string{"400", "401", "404"}},
-		{"/v1/payments/{id}/transaction", "post", "200", []string{"400", "401", "404", "409", "422", "503"}},
+		{"/v1/payments/{id}", "get", "200", []string{"400", "401", "404", "422", "503"}},
+		{"/v1/payments/{id}/transaction", "post", "200", []string{"400", "401", "404", "409", "422", "503", "504"}},
 	} {
 		responses := doc.Paths[route.path][route.method].Responses
 		var defaultResponse struct {

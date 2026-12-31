@@ -3,10 +3,12 @@ package controller
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 	"gorm.io/gorm"
@@ -133,11 +136,20 @@ func TestGetAndSubmitPaymentControllerMethods(t *testing.T) {
 	if err != nil || submitted.Body.Status != entity.PaymentSubmitted {
 		t.Fatalf("submit output = %#v, %v", submitted, err)
 	}
-	if _, err := server.get(context.Background(), &PaymentIDInput{ID: "not-a-uuid"}); err == nil {
-		t.Fatal("get accepted malformed UUID")
-	}
-	if _, err := server.submit(context.Background(), &SubmitInput{ID: "not-a-uuid"}); err == nil {
-		t.Fatal("submit accepted malformed UUID")
+	for _, invalidID := range []func() error{
+		func() error {
+			_, err := server.get(context.Background(), &PaymentIDInput{ID: "not-a-uuid"})
+			return err
+		},
+		func() error {
+			_, err := server.submit(context.Background(), &SubmitInput{ID: "not-a-uuid"})
+			return err
+		},
+	} {
+		problem, ok := errors.AsType[*Problem](invalidID())
+		if !ok || problem.Status != http.StatusUnprocessableEntity || len(problem.Violations) != 1 || problem.Violations[0].Field != "id" {
+			t.Fatalf("invalid UUID problem = %#v", problem)
+		}
 	}
 	if _, err := server.get(context.Background(), &PaymentIDInput{ID: uuid.NewString()}); err == nil {
 		t.Fatal("get succeeded for missing payment")
@@ -163,7 +175,7 @@ func TestMapErrorAndOutput(t *testing.T) {
 		{service.ErrNotFound, http.StatusNotFound},
 		{service.ErrConflict, http.StatusConflict},
 		{service.ErrInvalid, http.StatusUnprocessableEntity},
-		{errors.New("temporary dependency error"), http.StatusServiceUnavailable},
+		{errors.New("unexpected error"), http.StatusInternalServerError},
 	} {
 		mapped := mapError(context.Background(), tc.err)
 		status, ok := mapped.(interface{ GetStatus() int })
@@ -185,6 +197,43 @@ func TestMapErrorAndOutput(t *testing.T) {
 	}
 	if strings.TrimSpace(got.Location) == "" {
 		t.Fatal("output location was empty")
+	}
+}
+
+type testSQLState string
+
+func (e testSQLState) Error() string    { return "database error" }
+func (e testSQLState) SQLState() string { return string(e) }
+
+func TestDependencyFailureStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name, dependency string
+		err              error
+		want             int
+	}{
+		{"rpc timeout", "evm_rpc", context.DeadlineExceeded, http.StatusGatewayTimeout},
+		{"rpc network timeout", "evm_rpc", &net.DNSError{IsTimeout: true}, http.StatusGatewayTimeout},
+		{"rpc other failure", "evm_rpc", errors.New("provider failure"), http.StatusInternalServerError},
+		{"postgres timeout", "postgresql", context.DeadlineExceeded, http.StatusServiceUnavailable},
+		{"postgres closed connection", "postgresql", driver.ErrBadConn, http.StatusServiceUnavailable},
+		{"postgres network failure", "postgresql", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, http.StatusServiceUnavailable},
+		{"postgres unavailable", "postgresql", testSQLState("57P03"), http.StatusServiceUnavailable},
+		{"postgres connection exception", "postgresql", testSQLState("08006"), http.StatusServiceUnavailable},
+		{"postgres query error", "postgresql", testSQLState("42601"), http.StatusInternalServerError},
+		{"unknown dependency", "unknown", context.DeadlineExceeded, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := diagnostic.Wrap(tc.dependency, "operation", tc.err)
+			problem, ok := errors.AsType[*Problem](mapError(context.Background(), err))
+			if !ok || problem.Status != tc.want || problem.Code != problemCode(tc.want) {
+				t.Fatalf("problem = %#v, want status %d", problem, tc.want)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if status := dependencyStatus(ctx, diagnostic.Wrap("evm_rpc", "operation", context.DeadlineExceeded)); status != http.StatusInternalServerError {
+		t.Fatalf("canceled request classified as %d", status)
 	}
 }
 
@@ -267,6 +316,41 @@ func (s *failingGetStore) Get(context.Context, uuid.UUID) (entity.Payment, error
 	return entity.Payment{}, s.err
 }
 
+func TestDependencyFailureHTTPResponses(t *testing.T) {
+	id := uuid.New()
+	base := newControllerStore()
+	base.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending}
+	for _, tc := range []struct {
+		name, method, path, body, code, title string
+		store                                 service.PaymentStore
+		chain                                 *controllerChain
+		status                                int
+	}{
+		{"postgres", http.MethodGet, "/v1/payments/" + id.String(), "", "SERVICE_UNAVAILABLE", "Servis Kullanılamıyor", &failingGetStore{controllerStore: base, err: driver.ErrBadConn}, &controllerChain{}, http.StatusServiceUnavailable},
+		{"rpc", http.MethodPost, "/v1/payments/" + id.String() + "/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`, "GATEWAY_TIMEOUT", "Ağ Geçidi Zaman Aşımı", base, &controllerChain{err: context.DeadlineExceeded}, http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewServer(service.NewPayments(tc.store, tc.chain, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept-Language", "tr")
+			response, err := server.Handler().Test(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			var problem Problem
+			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != tc.status || problem.Status != tc.status || problem.Code != tc.code || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("response = %d, problem = %#v", response.StatusCode, problem)
+			}
+		})
+	}
+}
+
 func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	var output bytes.Buffer
 	previous := slog.Default()
@@ -286,7 +370,7 @@ func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusServiceUnavailable {
+	if response.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status = %d", response.StatusCode)
 	}
 	for _, want := range []string{`"dependency":"postgresql"`, `"operation":"get payment"`, `"error_kind":"failure"`} {

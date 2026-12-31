@@ -89,7 +89,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Use camelCase for application JSON fields. Keep `amountWei` and other large integers as decimal strings so JavaScript clients and Go code do not lose precision.
 - Use `Idempotency-Key` for payment intent creation. Document limits and collision behavior. Return the original resource for a matching replay; reject a replay whose input differs.
 - Return `201 Created` for a newly created payment intent and its matching idempotent replay, and `200 OK` for transaction attachment and status reads. Set a `Location` header for intent creation if it points to the canonical `GET` resource.
-- Malformed JSON, malformed identifiers, and malformed header syntax return 400. Well-formed values that fail domain validation return 422. Unknown payment IDs return 404. State/idempotency conflicts return 409. Missing/invalid credentials return 401.
+- Malformed JSON and request parsing failures return 400. Values that fail validation, including malformed UUID path parameters and invalid body fields, return 422. Unknown payment IDs return 404. State/idempotency conflicts return 409. Missing/invalid credentials return 401.
 - Do not silently accept a floating-point amount, normalize a transaction hash into an unrelated identifier, or return success before persistence has committed.
 - Do not add a custom general body-size limit only to mirror a different runtime. Add and test a limit if a concrete request type needs it.
 
@@ -114,6 +114,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Use RFC 9457 `application/problem+json`: `type` (`about:blank` for HTTP status problems), `title`, `status`, occurrence-specific `detail`, stable UPPER_SNAKE_CASE `code`, and UTC `timestamp` extension.
 - Field violations use `field`, stable `code` (`REQUIRED`, `EMPTY`, or `INVALID_VALUE`), and `message`. Do not return stack traces, database/provider payloads, credential values, or rejected signed/key material.
 - Preserve underlying causes in logs with structured context while keeping client messages safe. Map expected domain errors to documented HTTP statuses; unexpected dependency failures remain server-side errors with request-correlated telemetry.
+- Return 504 for an EVM RPC timeout and 503 for identifiable transient PostgreSQL unavailability. Return 500 for unclassified failures; do not treat caller cancellation as an upstream timeout. Keep localized Problem Details and OpenAPI responses aligned.
 
 ### Localization
 

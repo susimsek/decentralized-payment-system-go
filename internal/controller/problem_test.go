@@ -49,6 +49,41 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 	}
 }
 
+func TestAPIKeyAuthenticationContract(t *testing.T) {
+	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	app := server.Handler()
+	for _, tc := range []struct {
+		name, key, locale, title string
+		status                   int
+	}{
+		{"missing", "", "en", "Unauthorized", http.StatusUnauthorized},
+		{"invalid same length", strings.Repeat("x", len(controllerAPIKey)), "tr", "Kimlik Doğrulaması Gerekli", http.StatusUnauthorized},
+		{"invalid short", "wrong", "en", "Unauthorized", http.StatusUnauthorized},
+		{"valid", controllerAPIKey, "en", "", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
+			request.Header.Set("X-API-Key", tc.key)
+			request.Header.Set("Accept-Language", tc.locale)
+			response, err := app.Test(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			var problem Problem
+			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != tc.status || problem.Status != tc.status {
+				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
+			}
+			if tc.status == http.StatusUnauthorized && (problem.Code != "UNAUTHORIZED" || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" || response.Header.Get("WWW-Authenticate") != `ApiKey realm="Restricted"` || !strings.Contains(response.Header.Get("Vary"), "Accept-Language")) {
+				t.Fatalf("authentication response = %#v, headers = %#v", problem, response.Header)
+			}
+		})
+	}
+}
+
 func TestProblemCodeCoversHTTPStatuses(t *testing.T) {
 	for status, want := range map[int]string{
 		http.StatusBadRequest: "BAD_REQUEST", http.StatusPaymentRequired: "PAYMENT_REQUIRED",
@@ -58,7 +93,8 @@ func TestProblemCodeCoversHTTPStatuses(t *testing.T) {
 		http.StatusRequestTimeout: "REQUEST_TIMEOUT", http.StatusRequestEntityTooLarge: "CONTENT_TOO_LARGE",
 		http.StatusUnsupportedMediaType: "UNSUPPORTED_MEDIA_TYPE", http.StatusConflict: "CONFLICT",
 		http.StatusInternalServerError: "INTERNAL_ERROR", http.StatusServiceUnavailable: "SERVICE_UNAVAILABLE",
-		599: "HTTP_599",
+		http.StatusGatewayTimeout: "GATEWAY_TIMEOUT",
+		599:                       "HTTP_599",
 	} {
 		if got := problemCode(status); got != want {
 			t.Errorf("problemCode(%d) = %q, want %q", status, got, want)
@@ -147,5 +183,120 @@ func TestTranslatedOrHTTPUsesGenericTextForUnknownProblemCode(t *testing.T) {
 		if strings.HasPrefix(got, "error.UNKNOWN_CODE.") || got == "" {
 			t.Errorf("translatedOrHTTP(%q) = %q, expected generic text", part, got)
 		}
+	}
+}
+
+func TestMissingRequiredBodyFieldUsesItsName(t *testing.T) {
+	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	for _, tc := range []struct {
+		name, path, body, field, language, message string
+	}{
+		{"missing payer", "/v1/payments", `{"recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"1"}`, "payerAddress", "en", "This field is required."},
+		{"missing recipient", "/v1/payments", `{"payerAddress":"0x1111111111111111111111111111111111111111","amountWei":"1"}`, "recipientAddress", "tr", "Bu alan zorunludur."},
+		{"missing amount", "/v1/payments", `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222"}`, "amountWei", "en", "This field is required."},
+		{"missing transaction hash", "/v1/payments/00000000-0000-0000-0000-000000000001/transaction", `{}`, "transactionHash", "en", "This field is required."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Idempotency-Key", "valid-key")
+			request.Header.Set("Accept-Language", tc.language)
+			response, err := app.Test(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			var problem Problem
+			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != http.StatusUnprocessableEntity || problem.Status != response.StatusCode || problem.Code != "VALIDATION_ERROR" {
+				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
+			}
+			for _, violation := range problem.Violations {
+				if violation.Field == tc.field && violation.Code == "REQUIRED" && violation.Message == tc.message {
+					return
+				}
+			}
+			t.Fatalf("missing %s REQUIRED violation: %#v", tc.field, problem.Violations)
+		})
+	}
+}
+
+func TestInvalidPathUUIDReturnsValidationError(t *testing.T) {
+	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/v1/payments/not-a-uuid", ""},
+		{http.MethodPost, "/v1/payments/not-a-uuid/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("X-API-Key", controllerAPIKey)
+			response, err := app.Test(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			var problem Problem
+			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != http.StatusUnprocessableEntity || problem.Status != response.StatusCode || problem.Code != "VALIDATION_ERROR" || response.Header.Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
+			}
+			if len(problem.Violations) != 1 || problem.Violations[0].Field != "id" {
+				t.Fatalf("violations = %#v", problem.Violations)
+			}
+		})
+	}
+}
+
+func TestMalformedJSONAndInvalidBodyUseDifferentStatuses(t *testing.T) {
+	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	for _, tc := range []struct {
+		name, body, code string
+		status           int
+	}{
+		{"malformed JSON", `{"amountWei":`, "BAD_REQUEST", http.StatusBadRequest},
+		{"invalid amount", `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"0"}`, "VALIDATION_ERROR", http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("X-API-Key", controllerAPIKey)
+			request.Header.Set("Idempotency-Key", "valid-key")
+			response, err := app.Test(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			var problem Problem
+			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != tc.status || problem.Status != tc.status || problem.Code != tc.code {
+				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
+			}
+		})
+	}
+}
+
+func TestValidUnknownUUIDReturnsNotFound(t *testing.T) {
+	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
+	request.Header.Set("X-API-Key", controllerAPIKey)
+	response, err := server.Handler().Test(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var problem Problem
+	if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusNotFound || problem.Status != response.StatusCode || problem.Code != "NOT_FOUND" {
+		t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
 	}
 }

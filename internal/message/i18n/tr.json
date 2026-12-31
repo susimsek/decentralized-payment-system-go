@@ -37,6 +37,8 @@
   "error.INTERNAL_ERROR.detail": "İstek tamamlanamadı.",
   "error.SERVICE_UNAVAILABLE.title": "Servis Kullanılamıyor",
   "error.SERVICE_UNAVAILABLE.detail": "Servis şu anda kullanılamıyor.",
+  "error.GATEWAY_TIMEOUT.title": "Ağ Geçidi Zaman Aşımı",
+  "error.GATEWAY_TIMEOUT.detail": "Gerekli bir servis zamanında yanıt vermedi.",
   "error.http.title": "HTTP Hatası",
   "error.http.detail": "İstek tamamlanamadı."
 }

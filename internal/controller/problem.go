@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/validation"
 	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
 )
@@ -75,6 +77,8 @@ func problemCode(status int) string {
 		return "INTERNAL_ERROR"
 	case http.StatusServiceUnavailable:
 		return "SERVICE_UNAVAILABLE"
+	case http.StatusGatewayTimeout:
+		return "GATEWAY_TIMEOUT"
 	default:
 		return "HTTP_" + strconv.Itoa(status)
 	}
@@ -132,23 +136,46 @@ func validationMessageKey(code, field string) string {
 	}
 }
 
+// Huma reports missing object properties at body level and puts the property name in the message.
+func requiredBodyField(messageText string) string {
+	prefix, suffix, ok := strings.Cut(validation.MsgExpectedRequiredProperty, "%s")
+	if !ok {
+		return ""
+	}
+	field, ok := strings.CutPrefix(messageText, prefix)
+	if !ok {
+		return ""
+	}
+	field, ok = strings.CutSuffix(field, suffix)
+	if !ok {
+		return ""
+	}
+	return field
+}
+
 func init() {
-	huma.NewError = func(status int, detail string, errors ...error) huma.StatusError {
+	huma.NewError = func(status int, detail string, errs ...error) huma.StatusError {
 		problem := newProblem(status, detail)
 		if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
 			return problem
 		}
-		for _, err := range errors {
+		for _, err := range errs {
 			if err == nil {
 				continue
 			}
 			field, messageText := "request", err.Error()
-			if detailer, ok := err.(huma.ErrorDetailer); ok {
+			var detailer huma.ErrorDetailer
+			if errors.As(err, &detailer) && detailer.ErrorDetail() != nil {
 				errorDetail := detailer.ErrorDetail()
 				messageText = errorDetail.Message
 				field = strings.TrimPrefix(errorDetail.Location, "body.")
 				field = strings.TrimPrefix(field, "header.")
 				field = strings.TrimPrefix(field, "path.")
+				if field == "body" {
+					if missing := requiredBodyField(messageText); missing != "" {
+						field = missing
+					}
+				}
 				if field == "" {
 					field = "request"
 				}
