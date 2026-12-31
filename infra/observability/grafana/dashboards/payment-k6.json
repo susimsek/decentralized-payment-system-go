@@ -1,6 +1,6 @@
 {
   "uid": "payment-k6",
-  "title": "Payment API k6 Load Test",
+  "title": "Payment - API - K6",
   "tags": ["payment", "k6", "opentelemetry"],
   "timezone": "browser",
   "schemaVersion": 39,
