@@ -36,31 +36,41 @@ func TestIdempotencyAcquire(t *testing.T) {
 			mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectExec(`INSERT INTO "idempotency_keys" .*ON CONFLICT`).WillReturnResult(sqlmock.NewResult(0, tc.affected))
 			if tc.affected == 0 {
-				stored := make([]byte, 32)
-				copy(stored, tc.storedFingerprint)
-				var raw any
-				if tc.response != nil {
-					data, err := json.Marshal(tc.response)
-					if err != nil {
-						t.Fatal(err)
-					}
-					raw = data
-				}
-				mock.ExpectQuery(`SELECT "fingerprint","response" FROM "idempotency_keys" WHERE key = \$1`).WithArgs("key").WillReturnRows(sqlmock.NewRows([]string{"fingerprint", "response"}).AddRow(stored, raw))
+				expectIdempotencyRecord(t, mock, tc.storedFingerprint, tc.response)
 			}
 			mock.ExpectCommit()
 			outcome, response, err := store.Acquire(context.Background(), "key", fingerprint, uuid.New())
 			if err != nil || outcome != tc.want {
 				t.Fatalf("Acquire() = %v, %#v, %v", outcome, response, err)
 			}
-			if tc.response != nil && (response == nil || response.Status != tc.response.Status || string(response.Body) != string(tc.response.Body)) {
-				t.Fatalf("replay = %#v", response)
-			}
+			checkIdempotencyReplay(t, tc.response, response)
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
+}
+
+func checkIdempotencyReplay(t *testing.T, want, got *idempotency.Response) {
+	t.Helper()
+	if want != nil && (got == nil || got.Status != want.Status || !bytes.Equal(got.Body, want.Body)) {
+		t.Fatalf("replay = %#v", got)
+	}
+}
+
+func expectIdempotencyRecord(t *testing.T, mock sqlmock.Sqlmock, fingerprint string, response *idempotency.Response) {
+	t.Helper()
+	stored := make([]byte, 32)
+	copy(stored, fingerprint)
+	var raw any
+	if response != nil {
+		data, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = data
+	}
+	mock.ExpectQuery(`SELECT "fingerprint","response" FROM "idempotency_keys" WHERE key = \$1`).WithArgs("key").WillReturnRows(sqlmock.NewRows([]string{"fingerprint", "response"}).AddRow(stored, raw))
 }
 
 func TestIdempotencyResponseRoundTripPreservesOriginalBytes(t *testing.T) {
@@ -269,28 +279,7 @@ func TestIdempotencyAcquireErrors(t *testing.T) {
 			payments, mock := mockRepository(t)
 			store := NewIdempotency(payments.db)
 			mock.ExpectBegin()
-			lock := mock.ExpectExec(`SET LOCAL lock_timeout`)
-			if stage == "lock" {
-				lock.WillReturnError(errors.New("lock error"))
-			} else {
-				lock.WillReturnResult(sqlmock.NewResult(0, 0))
-			}
-			if stage != "lock" {
-				insert := mock.ExpectExec(`INSERT INTO "idempotency_keys" .*ON CONFLICT`)
-				if stage == "insert" {
-					insert.WillReturnError(errors.New("insert error"))
-				} else {
-					insert.WillReturnResult(sqlmock.NewResult(0, 0))
-				}
-			}
-			if stage == "select" || stage == "decode" {
-				query := mock.ExpectQuery(`SELECT "fingerprint","response" FROM "idempotency_keys" WHERE key = \$1`).WithArgs("key")
-				if stage == "select" {
-					query.WillReturnError(errors.New("select error"))
-				} else {
-					query.WillReturnRows(sqlmock.NewRows([]string{"fingerprint", "response"}).AddRow(make([]byte, 32), []byte("{")))
-				}
-			}
+			expectIdempotencyAcquireFailure(mock, stage)
 			mock.ExpectRollback()
 			_, _, err := store.Acquire(context.Background(), "key", [32]byte{}, uuid.New())
 			if err == nil {
@@ -301,4 +290,90 @@ func TestIdempotencyAcquireErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIdempotencyCompletionRejectsUnserializableResults(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		render func(entity.Payment) (idempotency.Response, error)
+	}{
+		{"renderer error", func(entity.Payment) (idempotency.Response, error) {
+			return idempotency.Response{}, errors.New("render failure")
+		}},
+		{"invalid JSON", func(entity.Payment) (idempotency.Response, error) {
+			return idempotency.Response{Body: []byte("{")}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payments, _ := mockRepository(t)
+			claim := &idempotency.Claim{Key: "key", Owner: uuid.New(), Render: tc.render}
+			ctx := idempotency.WithClaim(context.Background(), claim)
+			if err := completeIdempotency(ctx, payments.db, entity.Payment{}); err == nil || claim.Response != nil {
+				t.Fatalf("complete = %v, response %#v", err, claim.Response)
+			}
+		})
+	}
+}
+
+func TestIdempotencyLockPropagatesDatabaseErrors(t *testing.T) {
+	payments, mock := mockRepository(t)
+	claim := &idempotency.Claim{Key: "key", Owner: uuid.New()}
+	ctx := idempotency.WithClaim(context.Background(), claim)
+	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnError(errors.New("connection failure"))
+	if err := lockIdempotency(ctx, payments.db); err == nil {
+		t.Fatal("lock failure ignored")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+
+	payments, mock = mockRepository(t)
+	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnError(testDatabaseState("55P03"))
+	if err := lockIdempotency(ctx, payments.db); !errors.Is(err, idempotency.ErrOwnershipLost) {
+		t.Fatalf("lock timeout = %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type testDatabaseState string
+
+func (s testDatabaseState) Error() string    { return "database error" }
+func (s testDatabaseState) SQLState() string { return string(s) }
+
+func TestIdempotencyPrunePropagatesFailure(t *testing.T) {
+	payments, mock := mockRepository(t)
+	store := NewIdempotency(payments.db)
+	mock.ExpectBegin()
+	mock.ExpectExec(`DELETE FROM "idempotency_keys"`).WillReturnError(errors.New("database unavailable"))
+	mock.ExpectRollback()
+	if err := store.Prune(context.Background()); err == nil {
+		t.Fatal("prune failure ignored")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectIdempotencyAcquireFailure(mock sqlmock.Sqlmock, stage string) {
+	lock := mock.ExpectExec(`SET LOCAL lock_timeout`)
+	if stage == "lock" {
+		lock.WillReturnError(errors.New("lock error"))
+		return
+	}
+	lock.WillReturnResult(sqlmock.NewResult(0, 0))
+	insert := mock.ExpectExec(`INSERT INTO "idempotency_keys" .*ON CONFLICT`)
+	if stage == "insert" {
+		insert.WillReturnError(errors.New("insert error"))
+		return
+	}
+	insert.WillReturnResult(sqlmock.NewResult(0, 0))
+	query := mock.ExpectQuery(`SELECT "fingerprint","response" FROM "idempotency_keys" WHERE key = \$1`).WithArgs("key")
+	if stage == "select" {
+		query.WillReturnError(errors.New("select error"))
+		return
+	}
+	query.WillReturnRows(sqlmock.NewRows([]string{"fingerprint", "response"}).AddRow(make([]byte, 32), []byte("{")))
 }

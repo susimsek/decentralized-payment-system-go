@@ -35,16 +35,7 @@ func addDefaultProblem(_ *huma.OpenAPI, operation *huma.Operation) {
 func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 	addDefaultProblem(openapi, operation)
 	operation.Parameters = append(operation.Parameters, &huma.Param{Ref: "#/components/parameters/AcceptLanguage"})
-	if operation.OperationID == "createPayment" || operation.OperationID == "submitPaymentTransaction" {
-		for _, code := range []string{"200", "201", "409"} {
-			if response := operation.Responses[code]; response != nil && response.Ref == "" {
-				if response.Headers == nil {
-					response.Headers = make(map[string]*huma.Param)
-				}
-				response.Headers["Idempotent-Replayed"] = &huma.Param{Description: "True when the stored first response is replayed.", Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
-			}
-		}
-	}
+	addIdempotencyHeaders(operation)
 	for code, response := range operation.Responses {
 		if response == nil || response.Ref != "" {
 			continue
@@ -64,6 +55,22 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 			openapi.Components.Responses[common.name] = &huma.Response{Description: common.description, Content: response.Content}
 		}
 		operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
+	}
+}
+
+func addIdempotencyHeaders(operation *huma.Operation) {
+	if operation.OperationID != "createPayment" && operation.OperationID != "submitPaymentTransaction" {
+		return
+	}
+	for _, code := range []string{"200", "201", "409"} {
+		response := operation.Responses[code]
+		if response == nil || response.Ref != "" {
+			continue
+		}
+		if response.Headers == nil {
+			response.Headers = make(map[string]*huma.Param)
+		}
+		response.Headers["Idempotent-Replayed"] = &huma.Param{Description: "True when the stored first response is replayed.", Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
 	}
 }
 

@@ -17,6 +17,8 @@ import (
 
 type Idempotency struct{ db *gorm.DB }
 
+const activeClaimCondition = "key = ? AND owner = ? AND response IS NULL"
+
 func NewIdempotency(db *gorm.DB) *Idempotency { return &Idempotency{db: db} }
 
 func (s *Idempotency) Acquire(ctx context.Context, key string, fingerprint [32]byte, owner uuid.UUID) (idempotency.Outcome, *idempotency.Response, error) {
@@ -82,7 +84,7 @@ func lockIdempotency(ctx context.Context, tx *gorm.DB) error {
 		return err
 	}
 	var record entity.IdempotencyRecord
-	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("key").Where("key = ? AND owner = ? AND response IS NULL", claim.Key, claim.Owner).Find(&record)
+	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("key").Where(activeClaimCondition, claim.Key, claim.Owner).Find(&record)
 	if result.Error != nil {
 		var state interface{ SQLState() string }
 		if errors.As(result.Error, &state) && state.SQLState() == "55P03" {
@@ -113,7 +115,7 @@ func completeIdempotency(ctx context.Context, tx *gorm.DB, payment entity.Paymen
 	if err != nil {
 		return err
 	}
-	result := tx.Model(&entity.IdempotencyRecord{}).Where("key = ? AND owner = ? AND response IS NULL", claim.Key, claim.Owner).Update("response", gorm.Expr("?::jsonb", string(encoded)))
+	result := tx.Model(&entity.IdempotencyRecord{}).Where(activeClaimCondition, claim.Key, claim.Owner).Update("response", gorm.Expr("?::jsonb", string(encoded)))
 	if result.Error != nil {
 		return result.Error
 	}
@@ -132,12 +134,12 @@ func (s *Idempotency) Save(ctx context.Context, claim *idempotency.Claim, respon
 	if err != nil {
 		return false, err
 	}
-	result := s.db.WithContext(ctx).Model(&entity.IdempotencyRecord{}).Where("key = ? AND owner = ? AND response IS NULL", claim.Key, claim.Owner).Update("response", gorm.Expr("?::jsonb", string(encoded)))
+	result := s.db.WithContext(ctx).Model(&entity.IdempotencyRecord{}).Where(activeClaimCondition, claim.Key, claim.Owner).Update("response", gorm.Expr("?::jsonb", string(encoded)))
 	return result.RowsAffected == 1, result.Error
 }
 
 func (s *Idempotency) Release(ctx context.Context, claim *idempotency.Claim) error {
-	return s.db.WithContext(ctx).Where("key = ? AND owner = ? AND response IS NULL", claim.Key, claim.Owner).Delete(&entity.IdempotencyRecord{}).Error
+	return s.db.WithContext(ctx).Where(activeClaimCondition, claim.Key, claim.Owner).Delete(&entity.IdempotencyRecord{}).Error
 }
 
 func (s *Idempotency) Prune(ctx context.Context) error {
