@@ -169,8 +169,8 @@ func TestMapErrorAndOutput(t *testing.T) {
 		}
 	}
 	fieldErr := &service.FieldError{Field: "amountWei", Message: "invalid"}
-	problem, ok := mapError(fieldErr).(*Problem)
-	if !ok || problem.Status != http.StatusUnprocessableEntity || len(problem.Violations) != 1 || problem.Violations[0].Field != "amountWei" {
+	var problem *Problem
+	if !errors.As(mapError(fieldErr), &problem) || problem.Status != http.StatusUnprocessableEntity || len(problem.Violations) != 1 || problem.Violations[0].Field != "amountWei" {
 		t.Fatalf("field validation mapping = %#v", problem)
 	}
 	createdAt := time.Date(2026, time.December, 31, 10, 0, 0, 0, time.FixedZone("offset", 3*60*60))
@@ -193,7 +193,7 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 	})
 	app := server.Handler()
 
-	request := func(method, path, body string, authenticated bool) *http.Response {
+	request := func(method, path, body string, authenticated bool) int {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -204,22 +204,18 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("app.Test(%s %s): %v", method, path, err)
 		}
-		t.Cleanup(func() {
-			if err := response.Body.Close(); err != nil {
-				t.Errorf("close response body: %v", err)
-			}
-		})
-		return response
+		defer func() { _ = response.Body.Close() }()
+		return response.StatusCode
 	}
 
-	if response := request(http.MethodGet, "/livez", "", false); response.StatusCode != http.StatusOK {
-		t.Fatalf("liveness status = %d, want %d", response.StatusCode, http.StatusOK)
+	if status := request(http.MethodGet, "/livez", "", false); status != http.StatusOK {
+		t.Fatalf("liveness status = %d, want %d", status, http.StatusOK)
 	}
-	if response := request(http.MethodGet, "/readyz", "", false); response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("readiness status = %d, want %d", response.StatusCode, http.StatusServiceUnavailable)
+	if status := request(http.MethodGet, "/readyz", "", false); status != http.StatusServiceUnavailable {
+		t.Fatalf("readiness status = %d, want %d", status, http.StatusServiceUnavailable)
 	}
-	if response := request(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000000", "", false); response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthorized status = %d, want %d", response.StatusCode, http.StatusUnauthorized)
+	if status := request(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000000", "", false); status != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want %d", status, http.StatusUnauthorized)
 	}
 
 	createRequest := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(`{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"100"}`))
@@ -242,19 +238,19 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 		t.Fatalf("create response = %#v, location = %q", payment, created.Header.Get("Location"))
 	}
 
-	if response := request(http.MethodGet, "/v1/payments/"+payment.ID.String(), "", true); response.StatusCode != http.StatusOK {
-		t.Fatalf("get status = %d, want %d", response.StatusCode, http.StatusOK)
+	if status := request(http.MethodGet, "/v1/payments/"+payment.ID.String(), "", true); status != http.StatusOK {
+		t.Fatalf("get status = %d, want %d", status, http.StatusOK)
 	}
 
 	txHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	submitBody := `{"transactionHash":"` + txHash + `"}`
-	if response := request(http.MethodPost, "/v1/payments/"+payment.ID.String()+"/transaction", submitBody, true); response.StatusCode != http.StatusOK {
-		t.Fatalf("submit status = %d, want %d", response.StatusCode, http.StatusOK)
+	if status := request(http.MethodPost, "/v1/payments/"+payment.ID.String()+"/transaction", submitBody, true); status != http.StatusOK {
+		t.Fatalf("submit status = %d, want %d", status, http.StatusOK)
 	}
-	if response := request(http.MethodPost, "/v1/payments/not-a-uuid/transaction", submitBody, true); response.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("malformed submit status = %d, want %d", response.StatusCode, http.StatusUnprocessableEntity)
+	if status := request(http.MethodPost, "/v1/payments/not-a-uuid/transaction", submitBody, true); status != http.StatusUnprocessableEntity {
+		t.Fatalf("malformed submit status = %d, want %d", status, http.StatusUnprocessableEntity)
 	}
-	if response := request(http.MethodPost, "/v1/payments", `{"amountWei":"0"}`, true); response.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("validation status = %d, want %d", response.StatusCode, http.StatusUnprocessableEntity)
+	if status := request(http.MethodPost, "/v1/payments", `{"amountWei":"0"}`, true); status != http.StatusUnprocessableEntity {
+		t.Fatalf("validation status = %d, want %d", status, http.StatusUnprocessableEntity)
 	}
 }

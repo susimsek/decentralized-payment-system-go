@@ -44,7 +44,7 @@ func TestMainExitsWithFailureWhenConfigurationIsInvalid(t *testing.T) {
 		main()
 		return
 	}
-	command := exec.Command(os.Args[0], "-test.run=^TestMainExitsWithFailureWhenConfigurationIsInvalid$")
+	command := exec.Command(os.Args[0], "-test.run=^TestMainExitsWithFailureWhenConfigurationIsInvalid$") // #nosec G204 G702 -- executes this test binary only
 	command.Env = append(os.Environ(), "PAYMENT_MAIN_HELPER=1")
 	err := command.Run()
 	var exitError *exec.ExitError
@@ -186,7 +186,7 @@ func TestOpenDatabaseCreatesLazyPoolWithoutConnecting(t *testing.T) {
 
 func startupSettings() config.Settings {
 	return config.Settings{
-		Port: "8080", DatabaseURL: "postgres://payment:unused@127.0.0.1:1/payment?sslmode=disable",
+		Port: "8080", DatabaseURL: "postgres://127.0.0.1:1/payment?sslmode=disable",
 		EVMRPCURL: "http://127.0.0.1:8545", EVMChainID: 31337, Confirmations: 2,
 		ReconcileInterval: time.Hour, RPCTimeout: time.Second, DBMaxOpenConns: 12,
 		DBMaxIdleConns: 3, DBConnMaxLifetime: time.Minute, APIKey: strings.Repeat("k", 32),

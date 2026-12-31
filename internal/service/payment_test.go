@@ -375,32 +375,32 @@ func TestSubmitFailureAndIdempotentPaths(t *testing.T) {
 		return store, NewPayments(store, &chainClient{}, 31337, 2), id
 	}
 
-	store, application, id := newPending()
+	_, application, id := newPending()
 	_, err := application.Submit(context.Background(), id, "bad")
 	var fieldError *FieldError
 	if !errors.As(err, &fieldError) || fieldError.Field != "transactionHash" {
 		t.Fatalf("invalid hash error = %v", err)
 	}
 
-	store, application, id = newPending()
+	_, application, id = newPending()
 	application.chain = &chainClient{verifyErr: chain.ErrTransactionNotFound}
 	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
 		t.Fatalf("not-yet-visible transaction error = %v", err)
 	}
 
-	store, application, id = newPending()
+	_, application, id = newPending()
 	application.chain = &chainClient{verifyErr: chain.ErrInvalidTransfer}
 	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("mismatched transfer error = %v", err)
 	}
 
-	store, application, id = newPending()
+	_, application, id = newPending()
 	application.chain = &chainClient{verifyErr: errors.New("RPC unavailable")}
 	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "transaction does not match payment") {
 		t.Fatalf("RPC failure error = %v", err)
 	}
 
-	store, application, id = newPending()
+	store, application, id := newPending()
 	store.attachErr = gorm.ErrDuplicatedKey
 	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate attach error = %v", err)
