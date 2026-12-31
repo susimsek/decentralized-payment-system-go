@@ -45,7 +45,7 @@ services:
     image: grafana/otel-lgtm:0.42.0
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin-dev-only}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
     ports:
       - "${GRAFANA_BIND_ADDRESS:-127.0.0.1}:3000:3000"
       - "${OTLP_BIND_ADDRESS:-127.0.0.1}:4317:4317"
@@ -64,7 +64,7 @@ services:
     environment:
       PORT: "8080"
       DATABASE_URL: postgres://${POSTGRES_USER:-payment}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-payment_dev}?sslmode=disable
-      EVM_RPC_URL: ${EVM_RPC_URL:-http://host.docker.internal:8545}
+      EVM_RPC_URL: ${COMPOSE_EVM_RPC_URL:-http://host.docker.internal:8545}
       EVM_CHAIN_ID: ${EVM_CHAIN_ID:-31337}
       EVM_CONFIRMATIONS: ${EVM_CONFIRMATIONS:-2}
       EVM_RPC_TIMEOUT: ${EVM_RPC_TIMEOUT:-5s}
@@ -74,7 +74,7 @@ services:
       DB_CONN_MAX_LIFETIME: ${DB_CONN_MAX_LIFETIME:-30m}
       API_KEY: ${API_KEY:?Set API_KEY in .env}
       OTEL_SERVICE_NAME: decentralized-payment-api
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://lgtm:4318}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT:-http://lgtm:4318}
       OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1.0}
     ports:
@@ -112,7 +112,7 @@ services:
       K6_OTEL_SERVICE_NAME: k6-payment-intent
       K6_OTEL_METRIC_PREFIX: k6_
       K6_OTEL_EXPORTER_PROTOCOL: http/protobuf
-      K6_OTEL_HTTP_EXPORTER_ENDPOINT: ${K6_OTEL_HTTP_EXPORTER_ENDPOINT:-lgtm:4318}
+      K6_OTEL_HTTP_EXPORTER_ENDPOINT: ${COMPOSE_K6_OTEL_HTTP_EXPORTER_ENDPOINT:-lgtm:4318}
       K6_OTEL_HTTP_EXPORTER_INSECURE: "true"
     volumes:
       - ./load/k6:/scripts:ro

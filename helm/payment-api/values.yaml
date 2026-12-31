@@ -1,6 +1,11 @@
 replicaCount: 1
 revisionHistoryLimit: 10
 terminationGracePeriodSeconds: 30
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
 image:
   repository: suayb/decentralized-payment-system-go
   pullPolicy: Always
@@ -87,6 +92,10 @@ autoscaling:
   targetCPUUtilizationPercentage: 80
 k6:
   enabled: false
+  waitImage:
+    repository: busybox
+    tag: "1.37.0"
+    pullPolicy: IfNotPresent
   image:
     repository: grafana/k6
     tag: "2.4.0"

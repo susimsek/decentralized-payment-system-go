@@ -35,8 +35,8 @@ spec:
       {{- end }}
       initContainers:
         - name: wait-for-api
-          image: busybox:1.37.0
-          imagePullPolicy: IfNotPresent
+          image: "{{ .Values.k6.waitImage.repository }}:{{ .Values.k6.waitImage.tag }}"
+          imagePullPolicy: {{ .Values.k6.waitImage.pullPolicy }}
           command: ["sh", "-c"]
           args:
             - >-

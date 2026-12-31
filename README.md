@@ -140,11 +140,12 @@ The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) def
 
 ## Docker Compose
 
-Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. Its default RPC address is `http://host.docker.internal:8545`, but `.env.example` sets an address for running the API on the host. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set `EVM_RPC_URL` to an address reachable from the container and the chain settings before starting the app profile:
+Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Compose does not start an EVM node. `COMPOSE_EVM_RPC_URL` defaults to `http://host.docker.internal:8545`; set it to an RPC endpoint reachable from the API container. The Compose-specific `COMPOSE_OTEL_EXPORTER_OTLP_ENDPOINT` and `COMPOSE_K6_OTEL_HTTP_EXPORTER_ENDPOINT` default to the LGTM service and can be changed for an external collector. These settings are separate from the host endpoints in `.env.example`. Copy `.env.example` to `.env`, replace the example passwords and `API_KEY`, and configure the chain before starting the app profile:
 
 ```sh
 test -f .env || cp .env.example .env
-# Edit .env: use a random POSTGRES_PASSWORD and API_KEY, and configure EVM_RPC_URL/EVM_CHAIN_ID.
+# Edit .env: set POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD, API_KEY, and EVM_CHAIN_ID.
+# Set COMPOSE_EVM_RPC_URL if the node is not at host.docker.internal:8545.
 docker compose --profile app up -d
 docker compose ps
 ```
@@ -196,7 +197,7 @@ helm upgrade --install payment-api ./helm/payment-api \
 helm --namespace payments list
 ```
 
-The secret env file uses one `key=value` entry per line for `database-url`, `evm-rpc-url`, and `api-key`. Enable the optional k6 Job during install or upgrade with `--set k6.enabled=true`. It writes summary files to ephemeral pod storage by default; copy them before the Job's pod is removed, or set `k6.existingResultsPVC` to a pre-created claim. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. Set resource limits and telemetry endpoints in chart values for the target cluster. Remove the release with `helm --namespace payments uninstall payment-api`.
+The secret env file uses one `key=value` entry per line for `database-url`, `evm-rpc-url`, and `api-key`. The default rolling update keeps existing replicas available while new ones become ready; adjust `updateStrategy` if needed. Enable the optional k6 Job during install or upgrade with `--set k6.enabled=true`. Its readiness init container image can be changed with `k6.waitImage`. The Job writes summary files to ephemeral pod storage by default; copy them before the Job's pod is removed, or set `k6.existingResultsPVC` to a pre-created claim. `databasePool.maxOpenConnections`, `databasePool.maxIdleConnections`, and `databasePool.connectionMaxLifetime` map to the API's three `DB_*` pool settings. Set resource limits and telemetry endpoints in chart values for the target cluster. Remove the release with `helm --namespace payments uninstall payment-api`.
 
 ## Results
 
