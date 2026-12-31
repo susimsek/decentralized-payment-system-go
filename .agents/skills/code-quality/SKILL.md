@@ -145,7 +145,7 @@ These rules define this service's contract and operational expectations. Runtime
 
 - At startup verify both configured RPC endpoints report the configured chain ID. Readiness checks both endpoints and their agreed finalized checkpoint with a bounded probe.
 - Before attaching a transaction, verify its chain ID, recovered sender, destination, exact native value, and empty calldata. Do not accept a contract call as a native transfer.
-- Confirm or fail a payment only after both providers agree on receipt evidence, configured confirmation depth, and an agreed finalized checkpoint. An unmined or not-yet-finalized transaction remains `submitted`.
+- Confirm or fail a payment only after both providers agree on the transaction hash, block hash, block number and receipt status across initial and finality reads, configured confirmation depth, and an agreed finalized checkpoint. An unmined or not-yet-finalized transaction remains `submitted`.
 - Distinguish `ethereum.NotFound` from transport/provider errors. A transient RPC error must not turn a payment into failed or reorged.
 - Persist the receipt block hash. A missing or noncanonical receipt, a lagging chain head, or contradictory evidence is unresolved: retain the last state and retry. Do not change a previously finalized state when providers report contradictory evidence; emit a provider-disagreement outcome for operator investigation. Distinct URLs alone do not prove independent operation.
 - Treat confirmation depth and the finalized checkpoint as separate chain/environment policies; confirm provider support and semantics. Keep it explicit in configuration and benchmark metadata.

@@ -424,6 +424,20 @@ func TestReconcilePreservesConfirmedPaymentWhenReceiptIsMissing(t *testing.T) {
 	}
 }
 
+func TestReconcilePreservesFinalizedPaymentWhenProvidersDisagree(t *testing.T) {
+	id, txHash, block := uuid.New(), "transaction", "block"
+	store := newPaymentStore()
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &txHash, ReceiptBlockHash: &block, FinalityVerified: true}
+	client := &chainClient{reconcileErr: chain.ErrProviderDisagreement}
+	if err := NewPayments(store, client, 31337, 2).Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := store.payments[id]
+	if got.Status != entity.PaymentConfirmed || !got.FinalityVerified || got.ReceiptBlockHash == nil || *got.ReceiptBlockHash != block {
+		t.Fatalf("finalized payment changed: %#v", got)
+	}
+}
+
 func TestReconcilePreservesStateForUnresolvedReceipts(t *testing.T) {
 	for _, tc := range []struct {
 		name, initial, status, block string
@@ -434,6 +448,8 @@ func TestReconcilePreservesStateForUnresolvedReceipts(t *testing.T) {
 		{"unverified failed receipt", entity.PaymentFailed, "", "", chain.ErrReceiptUncertain},
 		{"unverified submitted receipt", entity.PaymentSubmitted, "", "", chain.ErrReceiptUncertain},
 		{"providers disagree", entity.PaymentSubmitted, "", "", chain.ErrProviderDisagreement},
+		{"providers disagree on confirmed payment", entity.PaymentConfirmed, "", "", chain.ErrProviderDisagreement},
+		{"providers disagree on failed payment", entity.PaymentFailed, "", "", chain.ErrProviderDisagreement},
 		{"lagging confirmations", entity.PaymentConfirmed, entity.PaymentSubmitted, "block", nil},
 		{"contradictory receipt", entity.PaymentFailed, entity.PaymentConfirmed, "block", nil},
 	} {

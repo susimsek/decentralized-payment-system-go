@@ -89,37 +89,62 @@ func (c *Client) VerifyTransfer(ctx context.Context, txHash, payer, recipient, a
 	return nil
 }
 
-func (c *Client) Reconcile(ctx context.Context, txHash string, confirmations uint64) (status, blockHash, reason string, err error) {
+type receiptEvidence struct {
+	transactionHash common.Hash
+	blockHash       common.Hash
+	blockNumber     uint64
+	status          uint64
+}
+
+type receiptObservation struct {
+	evidence receiptEvidence
+	status   string
+	reason   string
+}
+
+func extractReceiptEvidence(receipt *types.Receipt, expectedHash common.Hash) (receiptEvidence, error) {
+	if receipt == nil || receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() || receipt.TxHash != expectedHash ||
+		(receipt.Status != types.ReceiptStatusSuccessful && receipt.Status != types.ReceiptStatusFailed) {
+		return receiptEvidence{}, ErrReceiptUncertain
+	}
+	return receiptEvidence{transactionHash: receipt.TxHash, blockHash: receipt.BlockHash, blockNumber: receipt.BlockNumber.Uint64(), status: receipt.Status}, nil
+}
+
+func (c *Client) observe(ctx context.Context, txHash string, confirmations uint64) (receiptObservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	receipt, err := c.rpc.TransactionReceipt(ctx, common.HexToHash(txHash))
+	hash := common.HexToHash(txHash)
+	receipt, err := c.rpc.TransactionReceipt(ctx, hash)
 	if err != nil {
 		if errors.Is(err, ethereum.NotFound) {
-			return "", "", "", ErrReceiptNotFound
+			return receiptObservation{}, ErrReceiptNotFound
 		}
-		return "", "", "", err
+		return receiptObservation{}, err
 	}
-	blockHash = receipt.BlockHash.Hex()
+	evidence, err := extractReceiptEvidence(receipt, hash)
+	if err != nil {
+		return receiptObservation{}, err
+	}
 	head, err := c.rpc.BlockNumber(ctx)
 	if err != nil {
-		return "", "", "", fmt.Errorf("read latest block: %w", err)
+		return receiptObservation{}, fmt.Errorf("read latest block: %w", err)
 	}
-	if receipt.BlockNumber == nil || head < receipt.BlockNumber.Uint64() {
-		return "", "", "", ErrReceiptUncertain
+	if head < evidence.blockNumber {
+		return receiptObservation{}, ErrReceiptUncertain
 	}
 	canonicalHeader, err := c.rpc.HeaderByNumber(ctx, receipt.BlockNumber)
 	if err != nil {
-		return "", "", "", fmt.Errorf("read receipt block: %w", err)
+		return receiptObservation{}, fmt.Errorf("read receipt block: %w", err)
 	}
-	if canonicalHeader.Hash() != receipt.BlockHash {
-		return "", "", "", ErrReceiptUncertain
+	if canonicalHeader == nil || canonicalHeader.Number == nil || !canonicalHeader.Number.IsUint64() || canonicalHeader.Number.Uint64() != evidence.blockNumber || canonicalHeader.Hash() != evidence.blockHash {
+		return receiptObservation{}, ErrReceiptUncertain
 	}
-	depth := head - receipt.BlockNumber.Uint64() + 1
+	depth := head - evidence.blockNumber + 1
 	if depth < confirmations {
-		return "submitted", blockHash, "awaiting_confirmations", nil
+		return receiptObservation{evidence: evidence, status: "submitted", reason: "awaiting_confirmations"}, nil
 	}
-	if receipt.Status != types.ReceiptStatusSuccessful {
-		return "failed", blockHash, "receipt_failed", nil
+	if evidence.status == types.ReceiptStatusFailed {
+		return receiptObservation{evidence: evidence, status: "failed", reason: "receipt_failed"}, nil
 	}
-	return "confirmed", blockHash, "confirmation_policy_met", nil
+	return receiptObservation{evidence: evidence, status: "confirmed", reason: "confirmation_policy_met"}, nil
 }

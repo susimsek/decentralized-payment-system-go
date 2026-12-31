@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type fakeVerifiedProvider struct {
@@ -13,6 +14,7 @@ type fakeVerifiedProvider struct {
 	reconcileErr, verifyErr, readyErr, finalityErr, checkpointErr error
 	blockNumber, finalNumber                                      uint64
 	checkpoint                                                    common.Hash
+	finalEvidence                                                 *receiptEvidence
 	verified, closed                                              bool
 }
 
@@ -22,11 +24,22 @@ func (p *fakeVerifiedProvider) VerifyTransfer(context.Context, string, string, s
 	p.verified = true
 	return p.verifyErr
 }
-func (p *fakeVerifiedProvider) Reconcile(context.Context, string, uint64) (string, string, string, error) {
-	return p.status, p.block, p.reason, p.reconcileErr
+func (p *fakeVerifiedProvider) evidence(hash string) receiptEvidence {
+	status := uint64(types.ReceiptStatusSuccessful)
+	if p.status == "failed" {
+		status = types.ReceiptStatusFailed
+	}
+	return receiptEvidence{transactionHash: common.HexToHash(hash), blockHash: common.HexToHash(p.block), blockNumber: p.blockNumber, status: status}
 }
-func (p *fakeVerifiedProvider) finality(context.Context, string, string) (uint64, uint64, error) {
-	return p.blockNumber, p.finalNumber, p.finalityErr
+func (p *fakeVerifiedProvider) observe(_ context.Context, hash string, _ uint64) (receiptObservation, error) {
+	return receiptObservation{evidence: p.evidence(hash), status: p.status, reason: p.reason}, p.reconcileErr
+}
+func (p *fakeVerifiedProvider) finality(_ context.Context, hash string) (receiptEvidence, uint64, error) {
+	evidence := p.evidence(hash)
+	if p.finalEvidence != nil {
+		evidence = *p.finalEvidence
+	}
+	return evidence, p.finalNumber, p.finalityErr
 }
 func (p *fakeVerifiedProvider) finalizedHead(context.Context) (uint64, error) {
 	return p.finalNumber, p.finalityErr
@@ -51,6 +64,9 @@ func TestVerifiedReconcileRequiresAgreementAndFinality(t *testing.T) {
 		wantErr    error
 	}{
 		{"agreed finalized", func(_, _ *fakeVerifiedProvider) {}, "confirmed", nil},
+		{"agreed failed receipt", func(a, b *fakeVerifiedProvider) {
+			a.status, b.status, a.reason, b.reason = "failed", "failed", "receipt_failed", "receipt_failed"
+		}, "failed", nil},
 		{"not finalized", func(a, b *fakeVerifiedProvider) { a.finalNumber, b.finalNumber = 9, 9 }, "submitted", nil},
 		{"provider status disagreement", func(_, b *fakeVerifiedProvider) { b.status = "failed" }, "", ErrProviderDisagreement},
 		{"provider block disagreement", func(_, b *fakeVerifiedProvider) { b.block = "0xdef" }, "", ErrProviderDisagreement},
@@ -71,6 +87,10 @@ func TestVerifiedReconcileRequiresAgreementAndFinality(t *testing.T) {
 			a.status, b.status, a.reason, b.reason = "submitted", "submitted", "awaiting_confirmations", "awaiting_confirmations"
 		}, "submitted", nil},
 		{"one head lagging", func(_, b *fakeVerifiedProvider) { b.status, b.reason = "submitted", "awaiting_confirmations" }, "submitted", nil},
+		{"lagging head with conflicting receipt status", func(a, b *fakeVerifiedProvider) {
+			a.status, a.reason = "submitted", "awaiting_confirmations"
+			b.status, b.reason = "failed", "receipt_failed"
+		}, "", ErrProviderDisagreement},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := validProvider(), validProvider()
@@ -80,6 +100,41 @@ func TestVerifiedReconcileRequiresAgreementAndFinality(t *testing.T) {
 				t.Fatalf("Reconcile() = %q, %v; want %q, %v", status, err, tc.wantStatus, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestVerifiedRejectsReceiptChangesDuringFinality(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*receiptEvidence)
+	}{
+		{"transaction hash", func(e *receiptEvidence) { e.transactionHash = common.HexToHash("0x123") }},
+		{"block hash", func(e *receiptEvidence) { e.blockHash = common.HexToHash("0x456") }},
+		{"block number", func(e *receiptEvidence) { e.blockNumber++ }},
+		{"status", func(e *receiptEvidence) { e.status = types.ReceiptStatusFailed }},
+	} {
+		for _, provider := range []string{"primary", "verification", "both"} {
+			t.Run(tc.name+"/"+provider, func(t *testing.T) {
+				assertChangedEvidenceRejected(t, provider, tc.mutate)
+			})
+		}
+	}
+}
+
+func assertChangedEvidenceRejected(t *testing.T, provider string, mutate func(*receiptEvidence)) {
+	t.Helper()
+	a, b := validProvider(), validProvider()
+	changed := a.evidence("hash")
+	mutate(&changed)
+	if provider != "verification" {
+		a.finalEvidence = &changed
+	}
+	if provider != "primary" {
+		b.finalEvidence = &changed
+	}
+	status, _, _, err := (&Verified{primary: a, verification: b}).Reconcile(context.Background(), "hash", 2)
+	if status != "" || !errors.Is(err, ErrProviderDisagreement) {
+		t.Fatalf("changed evidence: status = %q, error = %v", status, err)
 	}
 }
 

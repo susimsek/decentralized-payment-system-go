@@ -166,14 +166,14 @@ func TestFinalityChecksReceiptAndCheckpoint(t *testing.T) {
 	txHash := common.HexToHash("0x123")
 	api := &rpcMock{chainID: big.NewInt(31337), header: block, receipt: &types.Receipt{Status: 1, TxHash: txHash, BlockNumber: big.NewInt(10), BlockHash: block.Hash(), Logs: []*types.Log{}}}
 	client := dialMock(t, api)
-	inclusion, finalized, err := client.finality(context.Background(), txHash.Hex(), block.Hash().Hex())
-	if err != nil || inclusion != 10 || finalized != 10 {
-		t.Fatalf("finality() = %d, %d, %v", inclusion, finalized, err)
+	evidence, finalized, err := client.finality(context.Background(), txHash.Hex())
+	if err != nil || evidence.blockNumber != 10 || finalized != 10 {
+		t.Fatalf("finality() = %#v, %d, %v", evidence, finalized, err)
 	}
 	if got, err := client.blockHash(context.Background(), 10); err != nil || got != block.Hash() {
 		t.Fatalf("blockHash() = %s, %v", got, err)
 	}
-	if _, _, err := client.finality(context.Background(), txHash.Hex(), common.Hash{}.Hex()); !errors.Is(err, ErrReceiptUncertain) {
+	if _, _, err := client.finality(context.Background(), common.Hash{}.Hex()); !errors.Is(err, ErrReceiptUncertain) {
 		t.Fatalf("mismatched receipt = %v", err)
 	}
 	if _, err := client.blockHash(context.Background(), 11); !errors.Is(err, ErrReceiptUncertain) {
@@ -255,18 +255,48 @@ func TestReconcileReceiptOutcomes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &rpcMock{chainID: chainID, head: tc.head, receipt: tc.receipt, receiptErr: tc.receiptErr, header: tc.header, headerErr: tc.headerErr, blockErr: tc.blockErr}
-			status, gotBlockHash, reason, err := dialMock(t, api).Reconcile(context.Background(), common.Hash{}.Hex(), tc.confirmations)
+			observation, err := dialMock(t, api).observe(context.Background(), common.Hash{}.Hex(), tc.confirmations)
 			if tc.wantErr != nil {
 				assertErrorMessage(t, err, tc.wantErr.Error())
 				return
 			}
-			if err != nil || status != tc.wantStatus || reason != tc.wantReason {
-				t.Fatalf("Reconcile() = %q, %q, %v; want %q, %q", status, reason, err, tc.wantStatus, tc.wantReason)
+			if err != nil || observation.status != tc.wantStatus || observation.reason != tc.wantReason {
+				t.Fatalf("observe() = %q, %q, %v; want %q, %q", observation.status, observation.reason, err, tc.wantStatus, tc.wantReason)
 			}
-			if tc.receipt != nil && gotBlockHash != tc.receipt.BlockHash.Hex() {
-				t.Fatalf("block hash = %q, want %q", gotBlockHash, tc.receipt.BlockHash.Hex())
+			if tc.receipt != nil && observation.evidence.blockHash != tc.receipt.BlockHash {
+				t.Fatalf("block hash = %q, want %q", observation.evidence.blockHash, tc.receipt.BlockHash)
 			}
 		})
+	}
+}
+
+func TestExtractReceiptEvidenceRejectsMalformedReceipts(t *testing.T) {
+	txHash := common.HexToHash("0x123")
+	valid := types.Receipt{TxHash: txHash, BlockHash: common.HexToHash("0x456"), BlockNumber: big.NewInt(10), Status: types.ReceiptStatusSuccessful}
+	for _, tc := range []struct {
+		name   string
+		change func(*types.Receipt)
+	}{
+		{"missing block number", func(r *types.Receipt) { r.BlockNumber = nil }},
+		{"negative block number", func(r *types.Receipt) { r.BlockNumber = big.NewInt(-1) }},
+		{"oversized block number", func(r *types.Receipt) { r.BlockNumber = new(big.Int).Lsh(big.NewInt(1), 64) }},
+		{"wrong transaction", func(r *types.Receipt) { r.TxHash = common.HexToHash("0x999") }},
+		{"unknown status", func(r *types.Receipt) { r.Status = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := valid
+			tc.change(&invalid)
+			if _, err := extractReceiptEvidence(&invalid, txHash); !errors.Is(err, ErrReceiptUncertain) {
+				t.Fatalf("extractReceiptEvidence() = %v", err)
+			}
+		})
+	}
+	if _, err := extractReceiptEvidence(nil, txHash); !errors.Is(err, ErrReceiptUncertain) {
+		t.Fatalf("nil receipt = %v", err)
+	}
+	got, err := extractReceiptEvidence(&valid, txHash)
+	if err != nil || got.transactionHash != txHash || got.blockHash != valid.BlockHash || got.blockNumber != 10 || got.status != types.ReceiptStatusSuccessful {
+		t.Fatalf("valid evidence = %#v, %v", got, err)
 	}
 }
 

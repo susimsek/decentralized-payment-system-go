@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"time"
 
+	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -15,8 +16,8 @@ type verifiedProvider interface {
 	Ready(context.Context) error
 	Close()
 	VerifyTransfer(context.Context, string, string, string, string) error
-	Reconcile(context.Context, string, uint64) (string, string, string, error)
-	finality(context.Context, string, string) (uint64, uint64, error)
+	observe(context.Context, string, uint64) (receiptObservation, error)
+	finality(context.Context, string) (receiptEvidence, uint64, error)
 	finalizedHead(context.Context) (uint64, error)
 	blockHash(context.Context, uint64) (common.Hash, error)
 }
@@ -84,65 +85,71 @@ func (v *Verified) VerifyTransfer(ctx context.Context, hash, payer, recipient, a
 }
 
 func (v *Verified) Reconcile(ctx context.Context, hash string, confirmations uint64) (string, string, string, error) {
-	status, block, reason, err := v.agreeReceipts(ctx, hash, confirmations)
-	if err != nil || status == "submitted" {
-		return status, block, reason, err
+	observation, err := v.agreeReceipts(ctx, hash, confirmations)
+	if err != nil {
+		return "", "", "", err
 	}
-	return v.verifyFinality(ctx, hash, status, block, reason)
+	if observation.status == "submitted" {
+		return observation.status, observation.evidence.blockHash.Hex(), observation.reason, nil
+	}
+	return v.verifyFinality(ctx, hash, observation)
 }
 
-func (v *Verified) agreeReceipts(ctx context.Context, hash string, confirmations uint64) (string, string, string, error) {
-	status, block, reason, firstErr := v.primary.Reconcile(ctx, hash, confirmations)
-	otherStatus, otherBlock, otherReason, secondErr := v.verification.Reconcile(ctx, hash, confirmations)
+func (v *Verified) agreeReceipts(ctx context.Context, hash string, confirmations uint64) (receiptObservation, error) {
+	first, firstErr := v.primary.observe(ctx, hash, confirmations)
+	second, secondErr := v.verification.observe(ctx, hash, confirmations)
 	if errors.Is(firstErr, ErrReceiptNotFound) && secondErr == nil || errors.Is(secondErr, ErrReceiptNotFound) && firstErr == nil {
-		return "", "", "", ErrProviderDisagreement
+		return receiptObservation{}, ErrProviderDisagreement
 	}
 	if firstErr != nil {
-		return "", "", "", firstErr
+		return receiptObservation{}, firstErr
 	}
 	if secondErr != nil {
-		return "", "", "", secondErr
+		return receiptObservation{}, secondErr
 	}
-	if block == otherBlock && (status == "submitted" && reason == "awaiting_confirmations" || otherStatus == "submitted" && otherReason == "awaiting_confirmations") {
-		return "submitted", block, "awaiting_confirmations", nil
+	if first.evidence != second.evidence {
+		return receiptObservation{}, ErrProviderDisagreement
 	}
-	if status != otherStatus || block != otherBlock || reason != otherReason {
-		return "", "", "", ErrProviderDisagreement
+	if first.status == "submitted" && first.reason == "awaiting_confirmations" || second.status == "submitted" && second.reason == "awaiting_confirmations" {
+		return receiptObservation{evidence: first.evidence, status: "submitted", reason: "awaiting_confirmations"}, nil
 	}
-	return status, block, reason, nil
+	if first.status != second.status || first.reason != second.reason {
+		return receiptObservation{}, ErrProviderDisagreement
+	}
+	return first, nil
 }
 
-func (v *Verified) verifyFinality(ctx context.Context, hash, status, block, reason string) (string, string, string, error) {
-	firstBlock, firstFinal, err := v.primary.finality(ctx, hash, block)
+func (v *Verified) verifyFinality(ctx context.Context, hash string, initial receiptObservation) (string, string, string, error) {
+	first, firstFinal, err := v.primary.finality(ctx, hash)
 	if err != nil {
 		return "", "", "", err
 	}
-	secondBlock, secondFinal, err := v.verification.finality(ctx, hash, block)
+	second, secondFinal, err := v.verification.finality(ctx, hash)
 	if err != nil {
 		return "", "", "", err
 	}
-	if firstBlock != secondBlock {
+	if first != initial.evidence || second != initial.evidence {
 		return "", "", "", ErrProviderDisagreement
 	}
 	checkpoint := min(firstFinal, secondFinal)
 	if err := v.checkCheckpoint(ctx, checkpoint); err != nil {
 		return "", "", "", err
 	}
-	if firstBlock > checkpoint {
-		return "submitted", block, "awaiting_finality", nil
+	if first.blockNumber > checkpoint {
+		return "submitted", first.blockHash.Hex(), "awaiting_finality", nil
 	}
-	firstInclusion, err := v.primary.blockHash(ctx, firstBlock)
+	firstInclusion, err := v.primary.blockHash(ctx, first.blockNumber)
 	if err != nil {
 		return "", "", "", err
 	}
-	secondInclusion, err := v.verification.blockHash(ctx, firstBlock)
+	secondInclusion, err := v.verification.blockHash(ctx, first.blockNumber)
 	if err != nil {
 		return "", "", "", err
 	}
-	if firstInclusion != common.HexToHash(block) || secondInclusion != firstInclusion {
+	if firstInclusion != first.blockHash || secondInclusion != firstInclusion {
 		return "", "", "", ErrProviderDisagreement
 	}
-	return status, block, reason, nil
+	return initial.status, first.blockHash.Hex(), initial.reason, nil
 }
 
 func (v *Verified) checkCheckpoint(ctx context.Context, number uint64) error {
@@ -160,24 +167,25 @@ func (v *Verified) checkCheckpoint(ctx context.Context, number uint64) error {
 	return nil
 }
 
-func (c *Client) finality(ctx context.Context, txHash, expectedBlock string) (uint64, uint64, error) {
+func (c *Client) finality(ctx context.Context, txHash string) (receiptEvidence, uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	receipt, err := c.rpc.TransactionReceipt(ctx, common.HexToHash(txHash))
 	if err != nil {
-		return 0, 0, err
+		if errors.Is(err, ethereum.NotFound) {
+			return receiptEvidence{}, 0, ErrReceiptNotFound
+		}
+		return receiptEvidence{}, 0, err
 	}
-	if receipt == nil || receipt.BlockNumber == nil || receipt.BlockHash.Hex() != expectedBlock || receipt.TxHash != common.HexToHash(txHash) {
-		return 0, 0, ErrReceiptUncertain
+	evidence, err := extractReceiptEvidence(receipt, common.HexToHash(txHash))
+	if err != nil {
+		return receiptEvidence{}, 0, err
 	}
 	finalized, err := c.finalizedHead(ctx)
 	if err != nil {
-		return 0, 0, err
+		return receiptEvidence{}, 0, err
 	}
-	if !receipt.BlockNumber.IsUint64() {
-		return 0, 0, ErrReceiptUncertain
-	}
-	return receipt.BlockNumber.Uint64(), finalized, nil
+	return evidence, finalized, nil
 }
 
 func (c *Client) finalizedHead(ctx context.Context) (uint64, error) {
