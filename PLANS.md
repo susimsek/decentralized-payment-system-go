@@ -4,7 +4,7 @@
 
 The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL persistence and migration, non-custodial native-transfer validation, receipt reconciliation, RFC 9457/localized errors, OTLP telemetry, k6 intent workload, CI, Compose, and Helm. The local unit suite passes at 92.3% coverage, including `cmd/payment-api/main.go`, using mocks and fakes only; it does not start PostgreSQL or EVM services.
 
-The SonarCloud project is provisioned and its latest published analysis is still the old baseline (19% coverage, 6 vulnerabilities, and 10 code smells). Local changes target at least 90% Sonar coverage with zero open findings; confirm that outcome after the next main analysis. Docker Hub publishing is configured in CI but its credentials and first published repository are not verified from this workspace. No public-network transaction or load benchmark has been run.
+SonarCloud analysis of commit `bc05c2b` reports 91% coverage, zero bugs, vulnerabilities, code smells, and security hotspots, and a passing quality gate. The same commit passed CI, including amd64 and arm64 image builds and Docker Hub publication. Later commits require their own CI and analysis results. No public-network transaction or load benchmark has been run.
 
 ## Product and API
 
@@ -25,12 +25,12 @@ The SonarCloud project is provisioned and its latest published analysis is still
 
 - [x] Add formatting, Go tests with coverage, `go vet`, pinned golangci-lint, and SonarCloud quality-gate workflow configuration.
 - [x] Provision the SonarCloud project and verify its first quality-gate result.
-- [ ] Confirm the fresh main SonarCloud analysis reports at least 90% coverage and zero open issues.
+- [x] Confirm a main SonarCloud analysis reports at least 90% coverage and zero open issues.
 - [x] Add OTLP traces, metrics, and logs, Fiber instrumentation, payment reconciliation metrics, and API/k6 dashboards.
 - [ ] Verify live telemetry delivery and dashboards against a running local LGTM stack.
 - [x] Add `.env.example`, versioned SQL migration, and local run/migration scripts without database reset behavior.
 - [x] Add a minimal non-root container and multi-architecture CI build/configuration checks.
-- [ ] Verify the image build and smoke check in CI; automated tests remain unit-only and do not start database or EVM services.
+- [x] Verify the image build and smoke check in CI; automated tests remain unit-only and do not start database or EVM services.
 - [x] Add optional Compose profiles for PostgreSQL, exporter, LGTM, API, and k6.
 - [ ] Manually verify Compose readiness and telemetry when local operational validation is requested; do not add an integration-test suite.
 - [x] Add Helm values, secret references, probes, resources, autoscaling/ingress options, and packaged optional k6 Job.
@@ -43,4 +43,4 @@ The SonarCloud project is provisioned and its latest published analysis is still
 - [x] Keep the current k6 journey explicitly separate from transaction submission and chain finality.
 - [ ] Add a local-EVM transaction-attachment workload with a safe pool of unique matching transaction fixtures.
 - [ ] Run a requested benchmark and publish results only with complete environment, workload, resource, and fixture metadata.
-- [ ] Confirm Docker Hub credentials and create the public image repository before the first CI publish.
+- [x] Confirm Docker Hub credentials and publish the multi-architecture image through CI.

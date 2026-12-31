@@ -15,7 +15,7 @@ The project also provides a repeatable performance and operations environment fo
 - Durable payment state and append-only status history in PostgreSQL.
 - Background receipt reconciliation, confirmation depth, failed-receipt handling, and reorg detection.
 - Typed API models, generated OpenAPI, health/readiness, RFC 9457 errors, structured logs, and OTLP telemetry.
-- k6 journeys for payment creation, transaction attachment, and status reads. A controlled local-chain test is distinct from public-network end-to-end latency.
+- A k6 journey for payment intent creation, idempotent replay, and status reads. A transaction-attachment workload with controlled local-chain fixtures remains planned and is distinct from public-network end-to-end latency.
 
 ## Acceptance criteria
 
