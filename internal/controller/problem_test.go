@@ -125,7 +125,7 @@ func TestHumaValidationErrorsBecomeProblemViolations(t *testing.T) {
 }
 
 func TestConflictMapsToCommonProblemDetailsCode(t *testing.T) {
-	statusError := mapError(service.ErrConflict)
+	statusError := mapError(context.Background(), service.ErrConflict)
 	problem, ok := errors.AsType[*Problem](statusError)
 	if !ok {
 		t.Fatalf("mapped conflict type = %T, want *Problem", statusError)

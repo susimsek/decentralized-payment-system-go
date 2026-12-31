@@ -18,8 +18,6 @@ A non-custodial Go API for creating and tracking native-asset payments on one co
 
 ![Payment architecture: client wallet, k6, payment service, EVM network, PostgreSQL, and Grafana OTel LGTM](img/ovr.png)
 
-The wallet broadcasts directly to the EVM network; the API verifies and tracks payment state. Go, PostgreSQL, Grafana, and Ethereum marks use [Dashboard Icons](https://dashboardicons.com/). The k6 mark follows the benchmark overview; the wallet uses [Lucide](https://lucide.dev/icons/wallet), and the payment-service mark uses [Google Material Symbols](https://fonts.google.com/icons).
-
 ## Table of Contents
 
 1. [Requirements](#requirements)

@@ -397,7 +397,7 @@ func TestSubmitFailureAndIdempotentPaths(t *testing.T) {
 
 	_, application, id = newPendingPayment()
 	application.chain = &chainClient{verifyErr: errors.New("RPC unavailable")}
-	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "transaction does not match payment") {
+	if _, err := application.Submit(context.Background(), id, validHash); err == nil || !strings.Contains(err.Error(), "verify payment transaction") {
 		t.Fatalf("RPC failure error = %v", err)
 	}
 

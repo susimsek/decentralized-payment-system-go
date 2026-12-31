@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/repository"
 	"github.com/susimsek/decentralized-payment-system-go/internal/telemetry"
@@ -87,7 +88,7 @@ func (s *Payments) Create(ctx context.Context, input CreatePayment) (entity.Paym
 		return entity.Payment{}, fmt.Errorf("idempotency key was used with different payment data: %w", ErrConflict)
 	}
 	if !repository.IsNotFound(err) {
-		return entity.Payment{}, fmt.Errorf("find idempotent payment: %w", err)
+		return entity.Payment{}, diagnostic.Wrap("postgresql", "find idempotent payment", err)
 	}
 	payment := entity.Payment{
 		ID: uuid.New(), IdempotencyKey: input.IdempotencyKey, ChainID: s.chainID,
@@ -103,7 +104,7 @@ func (s *Payments) Create(ctx context.Context, input CreatePayment) (entity.Paym
 		if lookupErr == nil {
 			return entity.Payment{}, fmt.Errorf("idempotency key was used with different payment data: %w", ErrConflict)
 		}
-		return entity.Payment{}, fmt.Errorf("create payment intent: %w", err)
+		return entity.Payment{}, diagnostic.Wrap("postgresql", "create payment intent", err)
 	}
 	telemetry.RecordPaymentTransition("", entity.PaymentPending)
 	return payment, nil
@@ -115,7 +116,7 @@ func (s *Payments) Get(ctx context.Context, id uuid.UUID) (entity.Payment, error
 		return entity.Payment{}, ErrNotFound
 	}
 	if err != nil {
-		return entity.Payment{}, fmt.Errorf("get payment: %w", err)
+		return entity.Payment{}, diagnostic.Wrap("postgresql", "get payment", err)
 	}
 	return payment, nil
 }
@@ -141,7 +142,7 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 		if errors.Is(err, chain.ErrInvalidTransfer) {
 			return entity.Payment{}, &FieldError{Field: "transactionHash", Message: err.Error()}
 		}
-		return entity.Payment{}, fmt.Errorf("transaction does not match payment: %w", err)
+		return entity.Payment{}, diagnostic.Wrap("evm_rpc", "verify payment transaction", err)
 	}
 	if err := s.store.AttachTransaction(ctx, id, strings.ToLower(txHash)); err != nil {
 		if repository.IsConflict(err) {
@@ -154,7 +155,7 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 		if lookupErr == nil && current.Status != entity.PaymentPending {
 			return entity.Payment{}, fmt.Errorf("payment is already %s: %w", current.Status, ErrConflict)
 		}
-		return entity.Payment{}, fmt.Errorf("attach transaction: %w", err)
+		return entity.Payment{}, diagnostic.Wrap("postgresql", "attach transaction", err)
 	}
 	telemetry.RecordPaymentTransition(payment.Status, entity.PaymentSubmitted)
 	return s.Get(ctx, id)
@@ -163,7 +164,7 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 func (s *Payments) Reconcile(ctx context.Context) error {
 	payments, err := s.store.ReconciliationBatch(ctx, 100)
 	if err != nil {
-		return fmt.Errorf("load payments for reconciliation: %w", err)
+		return diagnostic.Wrap("postgresql", "load payments for reconciliation", err)
 	}
 	var reconcileErrors []error
 	for _, payment := range payments {
@@ -188,7 +189,7 @@ func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment)
 	}
 	if err := s.store.SetChainState(ctx, payment.ID, status, blockHash, reason); err != nil {
 		telemetry.RecordReconciliation(ctx, "persistence_error", time.Since(started))
-		return fmt.Errorf("update reconciled payment state: %w", err)
+		return diagnostic.Wrap("postgresql", "update reconciled payment state", err)
 	}
 	if payment.Status != status {
 		telemetry.RecordPaymentTransition(payment.Status, status)
@@ -204,17 +205,17 @@ func (s *Payments) handleReconcileError(ctx context.Context, payment entity.Paym
 		}
 		if err := s.store.SetChainState(ctx, payment.ID, payment.Status, repositoryValue(payment.ReceiptBlockHash), "receipt_not_found"); err != nil {
 			telemetry.RecordReconciliation(ctx, "receipt_not_found", time.Since(started))
-			return fmt.Errorf("update reconciliation check time: %w", err)
+			return diagnostic.Wrap("postgresql", "update reconciliation check time", err)
 		}
 		telemetry.RecordReconciliation(ctx, "receipt_not_found", time.Since(started))
 		return nil
 	}
 	if err := s.store.SetChainState(ctx, payment.ID, payment.Status, repositoryValue(payment.ReceiptBlockHash), "rpc_retry"); err != nil {
 		telemetry.RecordReconciliation(ctx, "rpc_error", time.Since(started))
-		return errors.Join(fmt.Errorf("reconcile chain receipt: %w", reconcileErr), fmt.Errorf("update reconciliation check time: %w", err))
+		return errors.Join(diagnostic.Wrap("evm_rpc", "reconcile chain receipt", reconcileErr), diagnostic.Wrap("postgresql", "update reconciliation check time", err))
 	}
 	telemetry.RecordReconciliation(ctx, "rpc_error", time.Since(started))
-	return fmt.Errorf("reconcile chain receipt: %w", reconcileErr)
+	return diagnostic.Wrap("evm_rpc", "reconcile chain receipt", reconcileErr)
 }
 
 func (s *Payments) receiptBlockChanged(payment entity.Payment, blockHash string) bool {
@@ -227,7 +228,7 @@ func (s *Payments) receiptBlockChanged(payment entity.Payment, blockHash string)
 func (s *Payments) recordReorg(ctx context.Context, payment entity.Payment, reason, errorContext string, started time.Time) error {
 	if err := s.store.SetChainState(ctx, payment.ID, entity.PaymentReorged, "", reason); err != nil {
 		telemetry.RecordReconciliation(ctx, "reorg_error", time.Since(started))
-		return fmt.Errorf("%s: %w", errorContext, err)
+		return diagnostic.Wrap("postgresql", errorContext, err)
 	}
 	telemetry.RecordPaymentTransition(payment.Status, entity.PaymentReorged)
 	telemetry.RecordReconciliation(ctx, "reorg", time.Since(started))

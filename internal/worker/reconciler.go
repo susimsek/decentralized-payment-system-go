@@ -2,10 +2,10 @@ package worker
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
 
@@ -24,7 +24,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		if err := r.payments.Reconcile(ctx); err != nil && ctx.Err() == nil {
-			r.logger.ErrorContext(ctx, "payment reconciliation failed", "error_type", fmt.Sprintf("%T", err))
+			diagnostic.Log(ctx, r.logger, "payment reconciliation failed", err)
 		}
 		select {
 		case <-ctx.Done():

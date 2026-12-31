@@ -1,9 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -162,7 +165,7 @@ func TestMapErrorAndOutput(t *testing.T) {
 		{service.ErrInvalid, http.StatusUnprocessableEntity},
 		{errors.New("temporary dependency error"), http.StatusServiceUnavailable},
 	} {
-		mapped := mapError(tc.err)
+		mapped := mapError(context.Background(), tc.err)
 		status, ok := mapped.(interface{ GetStatus() int })
 		if !ok || status.GetStatus() != tc.want {
 			t.Errorf("mapError(%v) = %T, want status %d", tc.err, mapped, tc.want)
@@ -170,7 +173,7 @@ func TestMapErrorAndOutput(t *testing.T) {
 	}
 	fieldErr := &service.FieldError{Field: "amountWei", Message: "invalid"}
 	var problem *Problem
-	if !errors.As(mapError(fieldErr), &problem) || problem.Status != http.StatusUnprocessableEntity || len(problem.Violations) != 1 || problem.Violations[0].Field != "amountWei" {
+	if !errors.As(mapError(context.Background(), fieldErr), &problem) || problem.Status != http.StatusUnprocessableEntity || len(problem.Violations) != 1 || problem.Violations[0].Field != "amountWei" {
 		t.Fatalf("field validation mapping = %#v", problem)
 	}
 	createdAt := time.Date(2026, time.December, 31, 10, 0, 0, 0, time.FixedZone("offset", 3*60*60))
@@ -252,5 +255,46 @@ func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 	}
 	if status := request(http.MethodPost, "/v1/payments", `{"amountWei":"0"}`, true); status != http.StatusUnprocessableEntity {
 		t.Fatalf("validation status = %d, want %d", status, http.StatusUnprocessableEntity)
+	}
+}
+
+type failingGetStore struct {
+	*controllerStore
+	err error
+}
+
+func (s *failingGetStore) Get(context.Context, uuid.UUID) (entity.Payment, error) {
+	return entity.Payment{}, s.err
+}
+
+func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	secret := strings.Repeat("q", 42)
+	store := &failingGetStore{controllerStore: newControllerStore(), err: errors.New("postgres://user:" + secret + "@host/database")}
+	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
+	request.Header.Set("X-API-Key", controllerAPIKey)
+	response, err := server.Handler().Test(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d", response.StatusCode)
+	}
+	for _, want := range []string{`"dependency":"postgresql"`, `"operation":"get payment"`, `"error_kind":"failure"`} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("log missing %s: %s", want, output.String())
+		}
+	}
+	if strings.Contains(output.String(), secret) || strings.Contains(string(body), secret) {
+		t.Fatal("database error leaked in log or response")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
@@ -99,6 +101,21 @@ func (s *Server) Handler() *fiber.App {
 	config := huma.DefaultConfig("Decentralized Payment API", "0.1.0")
 	config.AllowAdditionalPropertiesByDefault = true
 	config.CreateHooks = nil
+	config.Components.Responses = map[string]*huma.Response{
+		"Problem": {
+			Description: "API error.",
+			Content: map[string]*huma.MediaType{
+				"application/problem+json": {Schema: &huma.Schema{Ref: "#/components/schemas/Problem"}},
+			},
+		},
+	}
+	config.Components.Parameters = map[string]*huma.Param{
+		"AcceptLanguage": {
+			Name: "Accept-Language", In: "header", Description: "Error message language; defaults to English.",
+			Schema: &huma.Schema{Type: "string"}, Example: "en",
+		},
+	}
+	config.OnAddOperation = append(config.OnAddOperation, customizeOperation)
 	config.Info.Description = "Creates and tracks non-custodial native-asset payments on one configured EVM network."
 	config.Tags = []*huma.Tag{{Name: "Payments", Description: "Payment intent and transaction lifecycle."}}
 	config.Transformers = append(config.Transformers, func(ctx huma.Context, _ string, value any) (any, error) {
@@ -142,7 +159,7 @@ func (s *Server) create(ctx context.Context, input *PaymentInput) (*PaymentOutpu
 		Recipient: input.Body.RecipientAddress, AmountWei: input.Body.AmountWei,
 	})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return output(payment, "/v1/payments/"+payment.ID.String()), nil
 }
@@ -154,7 +171,7 @@ func (s *Server) submit(ctx context.Context, input *SubmitInput) (*PaymentOutput
 	}
 	payment, err := s.payments.Submit(ctx, id, input.Body.TransactionHash)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return output(payment, ""), nil
 }
@@ -166,7 +183,7 @@ func (s *Server) get(ctx context.Context, input *PaymentIDInput) (*PaymentOutput
 	}
 	payment, err := s.payments.Get(ctx, id)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, mapError(ctx, err)
 	}
 	return output(payment, ""), nil
 }
@@ -180,7 +197,7 @@ func output(payment entity.Payment, location string) *PaymentOutput {
 	}}
 }
 
-func mapError(err error) error {
+func mapError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, service.ErrNotFound):
 		return huma.Error404NotFound("")
@@ -197,6 +214,7 @@ func mapError(err error) error {
 		}
 		return huma.Error422UnprocessableEntity("")
 	default:
+		diagnostic.Log(ctx, slog.Default(), "payment request failed", err)
 		return huma.Error503ServiceUnavailable("")
 	}
 }

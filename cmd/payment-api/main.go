@@ -17,6 +17,7 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/config"
 	"github.com/susimsek/decentralized-payment-system-go/internal/controller"
+	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/repository"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 	"github.com/susimsek/decentralized-payment-system-go/internal/telemetry"
@@ -30,7 +31,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("application stopped", "error_type", fmt.Sprintf("%T", err))
+		diagnostic.Log(context.Background(), slog.Default(), "application stopped", err)
 		os.Exit(1)
 	}
 }
@@ -92,21 +93,22 @@ func runWith(deps startupDependencies) error {
 	started := time.Now()
 	settings, err := deps.loadSettings()
 	if err != nil {
-		return err
+		return diagnostic.Wrap("configuration", "load settings", err)
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 	shutdownTelemetry, err := deps.startTelemetry(context.Background())
 	if err != nil {
-		return fmt.Errorf("start telemetry: %w", err)
+		return diagnostic.Wrap("telemetry", "start telemetry", err)
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := shutdownTelemetry(shutdownCtx); err != nil {
-			logger.Error("shut down telemetry", "error_type", fmt.Sprintf("%T", err))
+			diagnostic.Log(context.Background(), logger, "shut down telemetry failed", diagnostic.Wrap("telemetry", "shut down telemetry", err))
 		}
 	}()
+	logger = slog.Default()
 	telemetry.RecordApplicationStartedTime(time.Since(started))
 
 	ctx, stop := deps.signalContext(context.Background())
@@ -114,28 +116,28 @@ func runWith(deps startupDependencies) error {
 
 	db, sqlDB, err := deps.openDatabase(settings)
 	if err != nil {
-		return err
+		return diagnostic.Wrap("postgresql", "open database", err)
 	}
 	defer func() { _ = sqlDB.Close() }()
 	poolMetrics, err := otelsql.RegisterDBStatsMetrics(sqlDB)
 	if err != nil {
-		return fmt.Errorf("register PostgreSQL pool metrics: %w", err)
+		return diagnostic.Wrap("postgresql", "register database pool metrics", err)
 	}
 	defer func(registration metric.Registration) {
 		if err := registration.Unregister(); err != nil {
-			logger.Error("unregister PostgreSQL pool metrics", "error_type", fmt.Sprintf("%T", err))
+			diagnostic.Log(context.Background(), logger, "unregister database metrics failed", diagnostic.Wrap("postgresql", "unregister database pool metrics", err))
 		}
 	}(poolMetrics)
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 5*time.Second)
 	if err := sqlDB.PingContext(startupCtx); err != nil {
 		cancelStartup()
-		return fmt.Errorf("connect to PostgreSQL: %w", err)
+		return diagnostic.Wrap("postgresql", "connect to PostgreSQL", err)
 	}
 	chainClient, err := deps.dialChain(startupCtx, settings)
 	cancelStartup()
 	if err != nil {
-		return err
+		return diagnostic.Wrap("evm_rpc", "connect to EVM RPC", err)
 	}
 	telemetry.RecordApplicationReadyTime(time.Since(started))
 	defer chainClient.Close()
@@ -172,12 +174,12 @@ func runWith(deps startupDependencies) error {
 	select {
 	case <-ctx.Done():
 	case err := <-listenErr:
-		return fmt.Errorf("serve HTTP API: %w", err)
+		return diagnostic.Wrap("http", "serve HTTP API", err)
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelShutdown()
 	if err := deps.shutdown(app, shutdownCtx); err != nil {
-		return fmt.Errorf("shut down HTTP API: %w", err)
+		return diagnostic.Wrap("http", "shut down HTTP API", err)
 	}
 	return nil
 }
