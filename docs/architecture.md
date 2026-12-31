@@ -53,9 +53,9 @@ pending -> submitted -> confirmed
                      -> reorged -> submitted/confirmed
 ```
 
-`pending` means the intent exists. `submitted` means a matching transaction is known but is not yet final under the configured policy. `confirmed` requires a successful receipt and sufficient chain depth. `failed` means the canonical receipt reports failure. `reorged` records that a previously observed receipt was removed or changed; reconciliation can later confirm the transaction again.
+`pending` means the intent exists. `submitted` means a matching transaction is known but is not yet final under the configured policy. `confirmed` requires a successful receipt and sufficient chain depth. `failed` means the canonical receipt reports failure. `reorged` records that a previously confirmed or failed transaction was observed in a different provider-verified canonical block; reconciliation can later confirm the transaction again.
 
-Temporary RPC/provider errors do not change payment state. Payment confirmation depth is a chain-specific operational setting and must be selected for the target network before production use.
+Temporary RPC/provider errors, missing or noncanonical receipts, and lagging or contradictory evidence do not change the last payment state. An unresolved receipt is retried and may remain unresolved indefinitely; the stored status is the last verified observation, not proof that the receipt is still canonical. The service uses one RPC provider and does not establish independent agreement or finality. Payment confirmation depth is a chain-specific operational setting and must be selected for the target network before production use.
 
 ## Security boundary
 

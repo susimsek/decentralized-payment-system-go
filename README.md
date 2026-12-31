@@ -78,6 +78,8 @@ Liveness is available at `GET /livez`; readiness at `GET /readyz` checks Postgre
 4. A background reconciler reads the receipt and applies `pending`, `submitted`, `confirmed`, `failed`, or `reorged` state transitions. A transaction is not considered confirmed merely because it was broadcast.
 5. `GET /v1/payments/{id}` returns the latest persisted status.
 
+Missing or unverifiable receipts retain the last observed status and are retried. A verified receipt in a different canonical block records a reorg. This single-provider check does not establish independent agreement or finality, and unresolved receipts may remain unresolved.
+
 Amounts are decimal integer strings in the configured asset's smallest unit. Floating-point amounts are not accepted. Transaction hashes are database-unique, and status history is append-only.
 
 For either `POST`, an optional `Idempotency-Key` retains the first response for 24 hours. A matching retry returns that response with `Idempotent-Replayed: true`; use `GET` for the current payment state. Reusing a key with a different method, target, or body returns `400`, and a request still in progress returns `409`. PostgreSQL commits payment changes and the stored response together. The current shared service credential provides one global key scope. After 24 hours, a reused key can execute a new request.

@@ -190,8 +190,9 @@ func TestReconcileReceiptOutcomes(t *testing.T) {
 		{name: "receipt RPC failure", receiptErr: errors.New("rpc unavailable"), wantErr: errors.New("rpc unavailable")},
 		{name: "head RPC failure", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: blockHash, Logs: []*types.Log{}}, blockErr: errors.New("rpc unavailable"), wantErr: errors.New("read latest block: rpc unavailable")},
 		{name: "receipt block unavailable", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: blockHash, Logs: []*types.Log{}}, headerErr: errors.New("header unavailable"), wantErr: errors.New("read receipt block: header unavailable")},
-		{name: "noncanonical receipt", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: blockHash, Logs: []*types.Log{}}, header: &types.Header{Number: big.NewInt(10), Time: 2, Difficulty: big.NewInt(1), GasLimit: 30_000_000}, confirmations: 2, wantStatus: "submitted", wantReason: "receipt_not_canonical"},
-		{name: "missing receipt number", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockHash: blockHash, Logs: []*types.Log{}}, confirmations: 2, wantStatus: "submitted", wantReason: "receipt_not_canonical"},
+		{name: "noncanonical receipt", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: blockHash, Logs: []*types.Log{}}, header: &types.Header{Number: big.NewInt(10), Time: 2, Difficulty: big.NewInt(1), GasLimit: 30_000_000}, confirmations: 2, wantErr: ErrReceiptUncertain},
+		{name: "missing receipt number", head: 11, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockHash: blockHash, Logs: []*types.Log{}}, confirmations: 2, wantErr: ErrReceiptUncertain},
+		{name: "head behind receipt", head: 9, receipt: &types.Receipt{Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: blockHash, Logs: []*types.Log{}}, confirmations: 2, wantErr: ErrReceiptUncertain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &rpcMock{chainID: chainID, head: tc.head, receipt: tc.receipt, receiptErr: tc.receiptErr, header: tc.header, headerErr: tc.headerErr, blockErr: tc.blockErr}

@@ -406,7 +406,7 @@ func TestReconcileRecordsConfirmation(t *testing.T) {
 	}
 }
 
-func TestReconcileMovesRemovedConfirmedReceiptToReorged(t *testing.T) {
+func TestReconcilePreservesConfirmedPaymentWhenReceiptIsMissing(t *testing.T) {
 	store := newPaymentStore()
 	chain := &chainClient{reconcileErr: chain.ErrReceiptNotFound}
 	application := NewPayments(store, chain, 31337, 2)
@@ -418,8 +418,55 @@ func TestReconcileMovesRemovedConfirmedReceiptToReorged(t *testing.T) {
 	if err := application.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile reorg: %v", err)
 	}
-	if got := store.payments[id].Status; got != entity.PaymentReorged {
-		t.Fatalf("reorged payment status = %s, want reorged", got)
+	if got := store.payments[id]; got.Status != entity.PaymentConfirmed || got.ReceiptBlockHash == nil || *got.ReceiptBlockHash != blockHash {
+		t.Fatalf("payment after missing receipt = %#v", got)
+	}
+}
+
+func TestReconcilePreservesStateForUnresolvedReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name, initial, status, block string
+		err                          error
+	}{
+		{"missing failed receipt", entity.PaymentFailed, "", "", chain.ErrReceiptNotFound},
+		{"unverified confirmed receipt", entity.PaymentConfirmed, "", "", chain.ErrReceiptUncertain},
+		{"unverified failed receipt", entity.PaymentFailed, "", "", chain.ErrReceiptUncertain},
+		{"unverified submitted receipt", entity.PaymentSubmitted, "", "", chain.ErrReceiptUncertain},
+		{"lagging confirmations", entity.PaymentConfirmed, entity.PaymentSubmitted, "block", nil},
+		{"contradictory receipt", entity.PaymentFailed, entity.PaymentConfirmed, "block", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, txHash, block := uuid.New(), "transaction", "block"
+			store := newPaymentStore()
+			store.payments[id] = entity.Payment{ID: id, Status: tc.initial, TransactionHash: &txHash, ReceiptBlockHash: &block}
+			client := &chainClient{status: tc.status, blockHash: tc.block, reconcileErr: tc.err}
+			if err := NewPayments(store, client, 31337, 2).Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := store.payments[id]
+			if got.Status != tc.initial || got.ReceiptBlockHash == nil || *got.ReceiptBlockHash != block || got.ReconciliationVersion != 1 {
+				t.Fatalf("unresolved receipt changed payment: %#v", got)
+			}
+		})
+	}
+}
+
+func TestReconcileRecoversWhenReceiptReturns(t *testing.T) {
+	id, txHash, block := uuid.New(), "transaction", "block"
+	store := newPaymentStore()
+	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentSubmitted, TransactionHash: &txHash}
+	client := &chainClient{reconcileErr: chain.ErrReceiptNotFound}
+	application := NewPayments(store, client, 31337, 2)
+	if err := application.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	client.reconcileErr, client.status, client.blockHash = nil, entity.PaymentConfirmed, block
+	if err := application.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := store.payments[id]
+	if got.Status != entity.PaymentConfirmed || got.ReceiptBlockHash == nil || *got.ReceiptBlockHash != block {
+		t.Fatalf("payment after receipt returned = %#v", got)
 	}
 }
 
@@ -612,7 +659,7 @@ func TestReconcileStateChangesAndReorgs(t *testing.T) {
 	application = NewPayments(store, &chainClient{reconcileErr: chain.ErrReceiptNotFound}, 31337, 2)
 	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &hash}
 	store.setErr = errors.New("database unavailable")
-	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "record receipt reorg") {
+	if err := application.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "update reconciliation check time") {
 		t.Fatalf("removed receipt write error = %v", err)
 	}
 

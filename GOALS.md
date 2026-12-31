@@ -23,7 +23,7 @@ The project also provides a repeatable performance and operations environment fo
 - Within 24 hours, repeating a keyed POST with the same method, target and body replays the first response. Reusing the key with a different request returns 400; a matching in-progress request returns 409. Payment changes and their stored response commit atomically.
 - A transaction hash is unique and is attached only after RPC verification establishes the configured chain, expected payer, recipient, exact value, and no contract calldata.
 - State transitions and append-only payment events are recorded atomically. Transaction submission alone does not mark a payment as confirmed.
-- Only a successful receipt meeting the configured confirmation policy becomes confirmed. Failed receipts remain failed. Temporary RPC errors do not produce a payment failure. A missing or changed confirmed receipt is recorded as a reorg and is reconciled again.
+- Only a successful receipt meeting the configured confirmation policy becomes confirmed. Temporary RPC errors or unresolved receipt evidence preserve the last state. A receipt verified on a different canonical block records a reorg and is reconciled again.
 - API errors use `application/problem+json` with `type`, `title`, `status`, `detail`, a stable UPPER_SNAKE_CASE `code`, and a UTC `timestamp`; field errors use `violations` containing `field`, `code`, and `message`.
 - JSON uses camelCase; API timestamps are UTC RFC 3339 values. OpenAPI is generated from typed Huma operations and matches observable HTTP behavior.
 - PostgreSQL changes use versioned SQL migrations and constraints. The application never auto-migrates, resets, or seeds payment records.

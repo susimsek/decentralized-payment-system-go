@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrReceiptNotFound     = errors.New("transaction receipt not found")
+	ErrReceiptUncertain    = errors.New("receipt canonicality could not be established")
 	ErrTransactionNotFound = errors.New("transaction not found")
 	ErrInvalidTransfer     = errors.New("transaction does not match payment")
 )
@@ -101,14 +102,14 @@ func (c *Client) Reconcile(ctx context.Context, txHash string, confirmations uin
 		return "", "", "", fmt.Errorf("read latest block: %w", err)
 	}
 	if receipt.BlockNumber == nil || head < receipt.BlockNumber.Uint64() {
-		return "submitted", blockHash, "receipt_not_canonical", nil
+		return "", "", "", ErrReceiptUncertain
 	}
 	canonicalHeader, err := c.rpc.HeaderByNumber(ctx, receipt.BlockNumber)
 	if err != nil {
 		return "", "", "", fmt.Errorf("read receipt block: %w", err)
 	}
 	if canonicalHeader.Hash() != receipt.BlockHash {
-		return "submitted", blockHash, "receipt_not_canonical", nil
+		return "", "", "", ErrReceiptUncertain
 	}
 	depth := head - receipt.BlockNumber.Uint64() + 1
 	if depth < confirmations {

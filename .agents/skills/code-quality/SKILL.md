@@ -147,7 +147,7 @@ These rules define this service's contract and operational expectations. Runtime
 - Before attaching a transaction, verify its chain ID, recovered sender, destination, exact native value, and empty calldata. Do not accept a contract call as a native transfer.
 - A successful receipt is not confirmed until its block depth meets configured confirmations. A failed receipt becomes `failed`; an unmined transaction remains `submitted`.
 - Distinguish `ethereum.NotFound` from transport/provider errors. A transient RPC error must not turn a payment into failed or reorged.
-- Persist the receipt block hash. Detect disappearance or changed block identity after confirmation and record a reorg before reconciling the replacement canonical state.
+- Persist the receipt block hash. A missing or noncanonical receipt, a lagging chain head, or contradictory evidence is unresolved: retain the last state and retry. Record a reorg when a receipt verified against the provider's canonical header moves to a different block; reconcile its new state on a later pass. A single provider's result is not finality or independent verification.
 - Treat confirmation depth as a chain/environment policy, not universal finality. Keep it explicit in configuration and benchmark metadata.
 - Do not support token transfers until contract address, event matching, token decimals, transfer semantics, and receipt verification are specified and tested.
 
