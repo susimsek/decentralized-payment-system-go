@@ -3,7 +3,7 @@
 [![CI](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml/badge.svg)](https://github.com/susimsek/decentralized-payment-system-go/actions/workflows/ci.yml)
 [![Quality Gate](https://img.shields.io/sonar/quality_gate/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Quality%20Gate)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
 [![Coverage](https://img.shields.io/sonar/coverage/susimsek_decentralized-payment-system-go?server=https%3A%2F%2Fsonarcloud.io&label=Coverage)](https://sonarcloud.io/summary/new_code?id=susimsek_decentralized-payment-system-go&branch=main)
-[![Image Size](https://img.shields.io/docker/image-size/suayb/decentralized-payment-system-go/latest?arch=amd64&label=Image%20Size)](https://hub.docker.com/r/suayb/decentralized-payment-system-go)
+[![Image Size](https://img.shields.io/docker/image-size/suayb/decentralized-payment-system-go/latest?arch=amd64&label=Image%20Size&cacheSeconds=300)](https://hub.docker.com/r/suayb/decentralized-payment-system-go)
 [![Grafana](https://img.shields.io/badge/Grafana-Observability-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Fiber](https://img.shields.io/badge/Fiber-3.8.0-00ACD7?logo=go&logoColor=white)](https://gofiber.io/)
