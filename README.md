@@ -140,12 +140,12 @@ The project-local [Code Quality skill](.agents/skills/code-quality/SKILL.md) def
 
 ## Docker Compose
 
-Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Both profiles use the EVM RPC endpoint on the host through `host.docker.internal:8545` by default; Compose does not start an EVM node. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set the chain settings before starting the app profile:
+Compose is optional. The `app` profile starts PostgreSQL, its metrics exporter, Grafana OTel LGTM, and the API. The `load` profile starts the API and k6. Compose pulls the published API image from Docker Hub; `DOCKERHUB_USERNAME` defaults to `suayb` and `PAYMENT_IMAGE_TAG` defaults to `latest`. Set the tag to a published `sha-<commit>` tag for a repeatable run. Both profiles use the EVM RPC endpoint on the host through `host.docker.internal:8545` by default; Compose does not start an EVM node. Copy `.env.example` to `.env`, replace the example `POSTGRES_PASSWORD` and `API_KEY`, and set the chain settings before starting the app profile:
 
 ```sh
 test -f .env || cp .env.example .env
 # Edit .env: use a random POSTGRES_PASSWORD and API_KEY, and configure EVM_RPC_URL/EVM_CHAIN_ID.
-docker compose --profile app up --build -d
+docker compose --profile app up -d
 docker compose ps
 ```
 
@@ -154,7 +154,7 @@ The SQL file mounted into PostgreSQL's init directory runs only when the named d
 The API is available at `http://127.0.0.1:8080`; liveness and readiness are `/livez` and `/readyz`. To run the k6 workload, use the `load` profile; it waits for API readiness and writes result files under `./results` by default:
 
 ```sh
-docker compose --profile load run --build --rm k6
+docker compose --profile load run --rm k6
 ```
 
 Stop the Compose services without deleting persistent database or LGTM data:

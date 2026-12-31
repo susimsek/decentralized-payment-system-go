@@ -3,7 +3,7 @@ revisionHistoryLimit: 10
 terminationGracePeriodSeconds: 30
 image:
   repository: suayb/decentralized-payment-system-go
-  pullPolicy: IfNotPresent
+  pullPolicy: Always
   tag: latest
 imagePullSecrets: []
 nameOverride: ""
