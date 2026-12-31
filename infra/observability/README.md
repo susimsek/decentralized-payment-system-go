@@ -8,7 +8,7 @@ The API exports traces, metrics, and structured logs over OTLP/HTTP. The Compose
 
 ## Dashboards
 
-The provisioned **Decentralized Payment API** dashboard shows HTTP rate and latency, payment state transitions, reconciliation outcomes, reconciliation processing duration, database pool utilization/waits, and process resources. The **Payment API k6 Load Test** dashboard shows client request rate, intent-journey p95, success ratio, and dropped journeys.
+The provisioned **Decentralized Payment - Go Fiber** dashboard shows HTTP rate and latency, payment state transitions, reconciliation outcomes, reconciliation processing duration, database pool utilization/waits, and process resources. Compose mounts the dashboard and its provisioning configuration into Grafana.
 
 Payment IDs, wallet addresses, transaction hashes, and RPC credentials must not become metric labels or log fields. They create unbounded cardinality or expose sensitive context. SQL spans carry operation-level database telemetry but must not include bound values or connection strings. Use Tempo traces and carefully scoped logs for incident investigation; do not emit credentials or provider payloads.
 

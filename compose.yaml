@@ -54,6 +54,8 @@ services:
     volumes:
       - lgtm-data:/data
       - ./infra/observability/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./infra/observability/grafana/provisioning/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/payment.yaml:ro
+      - ./infra/observability/grafana/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/payment:ro
     cpus: ${LGTM_CPUS:-2.0}
     mem_limit: ${LGTM_MEMORY:-4g}
 
