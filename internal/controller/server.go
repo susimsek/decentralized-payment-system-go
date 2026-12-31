@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
+	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
@@ -30,17 +31,22 @@ import (
 type DependencyProbe func(context.Context) error
 
 type Server struct {
-	payments *service.Payments
-	apiKey   string
-	ready    DependencyProbe
+	payments    *service.Payments
+	apiKey      string
+	ready       DependencyProbe
+	idempotency *service.Idempotency
 }
 
-func NewServer(payments *service.Payments, apiKey string, ready DependencyProbe) *Server {
-	return &Server{payments: payments, apiKey: apiKey, ready: ready}
+func NewServer(payments *service.Payments, apiKey string, ready DependencyProbe, managers ...*service.Idempotency) *Server {
+	server := &Server{payments: payments, apiKey: apiKey, ready: ready}
+	if len(managers) != 0 {
+		server.idempotency = managers[0]
+	}
+	return server
 }
 
 type PaymentInput struct {
-	IdempotencyKey string `header:"Idempotency-Key" minLength:"8" maxLength:"128"`
+	IdempotencyKey string `header:"Idempotency-Key" doc:"Optional request key; matching retries replay the first response for 24 hours."`
 	Body           struct {
 		PayerAddress     string `json:"payerAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x1111111111111111111111111111111111111111"`
 		RecipientAddress string `json:"recipientAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x2222222222222222222222222222222222222222"`
@@ -53,8 +59,9 @@ type PaymentIDInput struct {
 }
 
 type SubmitInput struct {
-	ID   string `path:"id" format:"uuid"`
-	Body struct {
+	ID             string `path:"id" format:"uuid"`
+	IdempotencyKey string `header:"Idempotency-Key" doc:"Optional request key; matching retries replay the first response for 24 hours."`
+	Body           struct {
 		TransactionHash string `json:"transactionHash" minLength:"66" maxLength:"66" pattern:"^0x[0-9a-fA-F]{64}$" example:"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
 	}
 }
@@ -106,6 +113,9 @@ func (s *Server) Handler() *fiber.App {
 			return writeProblem(c, newProblem(http.StatusUnauthorized, ""))
 		},
 	}))
+	if s.idempotency != nil {
+		app.Use("/v1", s.idempotencyMiddleware)
+	}
 	config := huma.DefaultConfig("Decentralized Payment API", "0.1.0")
 	config.AllowAdditionalPropertiesByDefault = true
 	config.CreateHooks = nil
@@ -140,14 +150,14 @@ func (s *Server) Handler() *fiber.App {
 	huma.Register(api, huma.Operation{
 		OperationID: "createPayment", Method: http.MethodPost, Path: "/v1/payments",
 		Summary: "Create a payment intent", Tags: []string{"Payments"},
-		Description:   "Creates an idempotent native-asset payment intent. Amount is expressed in the asset's smallest unit.",
+		Description:   "Creates a native-asset payment intent. Amount is expressed in the asset's smallest unit. An optional Idempotency-Key replays the first response for 24 hours; a different request with the same key returns 400 and an in-progress request returns 409.",
 		DefaultStatus: http.StatusCreated, Security: []map[string][]string{{"apiKey": {}}},
 		Errors: []int{http.StatusBadRequest, http.StatusConflict, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
 	}, s.create)
 	huma.Register(api, huma.Operation{
 		OperationID: "submitPaymentTransaction", Method: http.MethodPost, Path: "/v1/payments/{id}/transaction",
 		Summary: "Submit a signed transaction hash", Tags: []string{"Payments"},
-		Description: "Associates a client-signed transaction hash after verifying chain, sender, recipient, and amount.",
+		Description: "Associates a client-signed transaction hash after verifying chain, sender, recipient, and amount. An optional Idempotency-Key replays the first response for 24 hours; a different request with the same key returns 400 and an in-progress request returns 409.",
 		Security:    []map[string][]string{{"apiKey": {}}},
 		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusUnprocessableEntity, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 	}, s.submit)
@@ -162,8 +172,14 @@ func (s *Server) Handler() *fiber.App {
 }
 
 func (s *Server) create(ctx context.Context, input *PaymentInput) (*PaymentOutput, error) {
+	key := input.IdempotencyKey
+	if claim := idempotency.FromContext(ctx); claim != nil {
+		key = claim.Owner.String()
+	} else if key == "" {
+		key = uuid.NewString()
+	}
 	payment, err := s.payments.Create(ctx, service.CreatePayment{
-		IdempotencyKey: input.IdempotencyKey, Payer: input.Body.PayerAddress,
+		IdempotencyKey: key, Payer: input.Body.PayerAddress,
 		Recipient: input.Body.RecipientAddress, AmountWei: input.Body.AmountWei,
 	})
 	if err != nil {
@@ -209,6 +225,10 @@ func mapError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, service.ErrNotFound):
 		return huma.Error404NotFound("")
+	case errors.Is(err, idempotency.ErrOwnershipLost):
+		problem := newProblem(http.StatusConflict, "")
+		problem.Code = "IDEMPOTENCY_KEY_IN_USE"
+		return problem
 	case errors.Is(err, service.ErrConflict):
 		return huma.Error409Conflict("")
 	case errors.Is(err, service.ErrInvalid):
@@ -254,7 +274,7 @@ func postgresUnavailable(err error, timedOut bool) bool {
 		return false
 	}
 	state := sqlError.SQLState()
-	return strings.HasPrefix(state, "08") || state == "57P01" || state == "57P02" || state == "57P03" || state == "53300"
+	return strings.HasPrefix(state, "08") || state == "57P01" || state == "57P02" || state == "57P03" || state == "53300" || state == "55P03" || state == "40P01" || state == "40001"
 }
 
 func writeProblem(ctx fiber.Ctx, problem *Problem) error {

@@ -2,11 +2,13 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
+	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -17,15 +19,42 @@ const paymentIDCondition = "id = ?"
 
 func NewPayments(db *gorm.DB) *Payments { return &Payments{db: db} }
 
-func (r *Payments) Create(ctx context.Context, payment *entity.Payment) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(payment).Error; err != nil {
+func (r *Payments) Create(ctx context.Context, payment *entity.Payment) (bool, error) {
+	created := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockIdempotency(ctx, tx); err != nil {
 			return err
 		}
-		return tx.Create(&entity.PaymentEvent{
+		// The unique key serializes competing inserts; READ COMMITTED lets the next
+		// statement see the winning transaction after ON CONFLICT waits for it.
+		result := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "idempotency_key"}}, DoNothing: true,
+		}).Create(payment)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			var existing entity.Payment
+			if err := tx.Where("idempotency_key = ?", payment.IdempotencyKey).First(&existing).Error; err != nil {
+				return err
+			}
+			*payment = existing
+			return completeIdempotency(ctx, tx, existing)
+		}
+		if err := tx.Create(&entity.PaymentEvent{
 			PaymentID: payment.ID, ToStatus: entity.PaymentPending, Reason: "payment_created",
-		}).Error
-	})
+		}).Error; err != nil {
+			return err
+		}
+		created = true
+		return completeIdempotency(ctx, tx, *payment)
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		if claim := idempotency.FromContext(ctx); claim != nil {
+			claim.Response = nil
+		}
+	}
+	return created && err == nil, err
 }
 
 func (r *Payments) Get(ctx context.Context, id uuid.UUID) (entity.Payment, error) {
@@ -41,27 +70,49 @@ func (r *Payments) ByIdempotencyKey(ctx context.Context, key string) (entity.Pay
 }
 
 func (r *Payments) AttachTransaction(ctx context.Context, id uuid.UUID, txHash string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
-			return err
-		}
-		if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && *payment.TransactionHash == txHash {
-			return nil
-		}
-		if payment.Status != entity.PaymentPending {
-			return fmt.Errorf("payment cannot accept a transaction while %s", payment.Status)
-		}
-		if err := tx.Model(&payment).Updates(map[string]any{
-			"status": entity.PaymentSubmitted, "transaction_hash": txHash, "receipt_block_hash": nil,
-		}).Error; err != nil {
-			return err
-		}
-		return tx.Create(&entity.PaymentEvent{
-			PaymentID: id, FromStatus: entity.PaymentPending, ToStatus: entity.PaymentSubmitted,
-			Reason: "transaction_attached",
-		}).Error
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return attachTransaction(ctx, tx, id, txHash)
 	})
+	if err != nil {
+		if claim := idempotency.FromContext(ctx); claim != nil {
+			claim.Response = nil
+		}
+	}
+	return err
+}
+
+func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash string) error {
+	if err := lockIdempotency(ctx, tx); err != nil {
+		return err
+	}
+	var payment entity.Payment
+	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+		return err
+	}
+	if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && *payment.TransactionHash == txHash {
+		return completeIdempotency(ctx, tx, payment)
+	}
+	if payment.Status != entity.PaymentPending {
+		return fmt.Errorf("payment cannot accept a transaction while %s", payment.Status)
+	}
+	if err := tx.Model(&payment).Updates(map[string]any{
+		"status": entity.PaymentSubmitted, "transaction_hash": txHash, "receipt_block_hash": nil,
+	}).Error; err != nil {
+		return err
+	}
+	if err := tx.Create(&entity.PaymentEvent{
+		PaymentID: id, FromStatus: entity.PaymentPending, ToStatus: entity.PaymentSubmitted, Reason: "transaction_attached",
+	}).Error; err != nil {
+		return err
+	}
+	if idempotency.FromContext(ctx) != nil {
+		var updated entity.Payment
+		if err := tx.First(&updated, paymentIDCondition, id).Error; err != nil {
+			return err
+		}
+		payment = updated
+	}
+	return completeIdempotency(ctx, tx, payment)
 }
 
 func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity.Payment, error) {

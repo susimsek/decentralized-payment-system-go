@@ -55,7 +55,7 @@ Do not infer improvement from fewer lines, fewer conditionals, or newer syntax. 
 - **Correctness:** ordinary, duplicate, invalid, concurrent, pending, failed, confirmed, unavailable-RPC, and reorg paths have explicit outcomes. Check status transitions and errors end to end.
 - **Amount integrity:** accept only positive canonical base-10 integer strings within `NUMERIC(78,0)`; never convert through `float32` or `float64`.
 - **Transaction integrity:** match configured chain ID, recovered sender, recipient, exact value, native-transfer shape, receipt status, receipt block identity, and configured confirmation depth.
-- **Idempotency/concurrency:** same key and same input returns the original payment; same key with different input conflicts. Unique database constraints and transaction behavior remain effective under races.
+- **Idempotency/concurrency:** the same key, method, target and body replay the original response; a different request is rejected. Unique database constraints, owner fencing and transaction behavior remain effective under races.
 - **Security:** never accept, derive, store, use, or log private keys. Do not expose API keys, credentials, raw RPC/provider errors, stack traces, signed payloads, or internal SQL through client errors or telemetry.
 - **Persistence:** event history is append-only; a state update and its event commit atomically. Check constraints, indexes, isolation, context propagation, query bounds, and migration compatibility.
 - **HTTP/OpenAPI:** typed models match JSON, constraints, omission/null behavior, status codes, error media type, headers, and security. Generated OpenAPI is the contract evidence.
@@ -81,15 +81,16 @@ These rules define this service's contract and operational expectations. Runtime
 
 - Keep the runtime path layered: Fiber/Huma controller → payment service → focused PostgreSQL repository and EVM adapter. The background worker invokes the same service/reconciliation rules instead of reimplementing them.
 - Keep startup and dependency wiring in `cmd/payment-api`. Keep configuration parsing in `internal/config`, persistence models in `internal/entity`, and OpenTelemetry setup in `internal/telemetry`.
+- Keep idempotency HTTP handling in controllers, request coordination in services, GORM queries and transaction boundaries in repositories, and database models in entities. Share only the request-scoped contract needed by these layers.
 - Propagate request and worker contexts to GORM and RPC. Derive bounded timeouts at I/O boundaries; do not use a Fiber context after its request lifecycle.
 - Use focused interfaces only at boundaries needing substitution, testing, or multiple real implementations. Do not introduce interfaces solely to relocate documentation or add indirection.
 
 ### HTTP and JSON
 
 - Use camelCase for application JSON fields. Keep `amountWei` and other large integers as decimal strings so JavaScript clients and Go code do not lose precision.
-- Use `Idempotency-Key` for payment intent creation. Document limits and collision behavior. Return the original resource for a matching replay; reject a replay whose input differs.
+- Support optional `Idempotency-Key` on POST requests. Replay the original response for 24 hours with `Idempotent-Replayed`; reject a different method, target or body under the same key with 400, and return 409 while the matching request is in progress. Current credentials have one global key scope.
 - Return `201 Created` for a newly created payment intent and its matching idempotent replay, and `200 OK` for transaction attachment and status reads. Set a `Location` header for intent creation if it points to the canonical `GET` resource.
-- Malformed JSON and request parsing failures return 400. Values that fail validation, including malformed UUID path parameters and invalid body fields, return 422. Unknown payment IDs return 404. State/idempotency conflicts return 409. Missing/invalid credentials return 401.
+- Malformed JSON and request parsing failures return 400. Values that fail validation, including malformed UUID path parameters and invalid body fields, return 422. Unknown payment IDs return 404. State conflicts and idempotency keys in use return 409. Missing/invalid credentials return 401.
 - Do not silently accept a floating-point amount, normalize a transaction hash into an unrelated identifier, or return success before persistence has committed.
 - Do not add a custom general body-size limit only to mirror a different runtime. Add and test a limit if a concrete request type needs it.
 
@@ -131,7 +132,8 @@ These rules define this service's contract and operational expectations. Runtime
 ### Persistence and data integrity
 
 - Persist amount as PostgreSQL `NUMERIC(78,0)` and expose decimal string values. Preserve exactness through validation, GORM, JSON, and k6 checks.
-- Add unique constraints for idempotency key and transaction hash. Application prechecks improve messages but do not replace database constraints or race handling.
+- Keep unique PostgreSQL constraints for idempotency claims and transaction hashes. Do not rely on process-local locks or cache for correctness.
+- Fence claims by owner, save the first response in the same transaction as payment changes, and allow a matching unfinished claim to be taken over after one minute. Keep claims for 24 hours and prune expired entries in bounded batches. Never hold the claim's transaction lock during external RPC calls.
 - Review GORM conditions and updates for zero-value fields. Struct-based conditions omit zero values by default; when scoping a payment operation by an owner or merchant ID, use an explicit predicate or selected fields so a zero-valued identifier cannot silently remove the required scope.
 - Keep payment states explicit: `pending`, `submitted`, `confirmed`, `failed`, and `reorged`. Validate transitions at the owning service/repository boundary.
 - Append status events with each committed state transition in the same database transaction. Do not update or delete historical payment events.

@@ -72,13 +72,15 @@ Liveness is available at `GET /livez`; readiness at `GET /readyz` checks Postgre
 
 ## Payment flow
 
-1. `POST /v1/payments` creates an intent. Send the payer and recipient EVM addresses, integer `amountWei`, and an `Idempotency-Key` header.
+1. `POST /v1/payments` creates an intent. Send the payer and recipient EVM addresses, integer `amountWei`, and optionally an `Idempotency-Key` header for safe retries.
 2. The client builds, signs, and broadcasts the native-asset transfer using its wallet.
 3. `POST /v1/payments/{id}/transaction` attaches the resulting transaction hash. The API checks chain ID, recovered sender, recipient, exact integer value, and that the transaction is not a contract call.
 4. A background reconciler reads the receipt and applies `pending`, `submitted`, `confirmed`, `failed`, or `reorged` state transitions. A transaction is not considered confirmed merely because it was broadcast.
 5. `GET /v1/payments/{id}` returns the latest persisted status.
 
-Amounts are decimal integer strings in the configured asset's smallest unit. Floating-point amounts are not accepted. Idempotency keys and transaction hashes are database-unique, and status history is append-only.
+Amounts are decimal integer strings in the configured asset's smallest unit. Floating-point amounts are not accepted. Transaction hashes are database-unique, and status history is append-only.
+
+For either `POST`, an optional `Idempotency-Key` retains the first response for 24 hours. A matching retry returns that response with `Idempotent-Replayed: true`; use `GET` for the current payment state. Reusing a key with a different method, target, or body returns `400`, and a request still in progress returns `409`. PostgreSQL commits payment changes and the stored response together. The current shared service credential provides one global key scope. After 24 hours, a reused key can execute a new request.
 
 The current `API_KEY` is a single service credential for local/MVP access. It is not merchant-scoped identity or a production account model.
 
@@ -102,7 +104,7 @@ The application uses these conventions:
 | Persistence | GORM with database constraints for idempotency and transaction uniqueness |
 | Amounts | Positive integer strings in the native asset's smallest unit; PostgreSQL `NUMERIC(78,0)` |
 | Error handling | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`, stable `code`, UTC `timestamp`, optional `violations` |
-| Input validation | 400 malformed JSON or request parsing; 422 invalid body fields or path UUID; 409 state/idempotency conflict |
+| Input validation | 400 malformed JSON or reused idempotency key with a different request; 422 invalid body fields or path UUID; 409 state conflict or idempotency key in use |
 | Internationalization | `Accept-Language`: English and Turkish; English fallback |
 | JSON | `camelCase`; absent optional values omitted |
 | Date and time | UTC, [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) `date-time` |
@@ -153,7 +155,7 @@ docker compose --profile app up -d
 docker compose ps
 ```
 
-The SQL file mounted into PostgreSQL's init directory runs only when the named data volume is first initialized and empty. Existing volumes do not automatically apply later migration files; apply schema changes explicitly with `scripts/migrate.sh` against the target `DATABASE_URL`.
+The SQL files mounted into PostgreSQL's init directory run only when the named data volume is first initialized and empty. Existing volumes do not automatically apply later migrations; apply `002_idempotency.sql` explicitly to a database that already has `001_create_payments.sql`.
 
 The API is available at `http://127.0.0.1:8080`; liveness and readiness are `/livez` and `/readyz`. To run the k6 workload, use the `load` profile; it waits for API readiness and writes result files under `./results` by default:
 
@@ -173,7 +175,7 @@ See `compose.yaml` and the local observability guide for resource controls and e
 
 ## Helm
 
-The chart deploys the API and can optionally create a k6 Job. PostgreSQL, an EVM JSON-RPC endpoint, and an OTLP collector are external to the chart and must be reachable from the cluster. The chart does not apply SQL migrations; apply `infra/postgres/migrations/001_create_payments.sql` out of band, for example with `scripts/migrate.sh` using the target database URL, before deploying. Create the chart's referenced Secret in the same Kubernetes namespace as the Helm release; it must contain `database-url`, `evm-rpc-url`, and `api-key`. Keep the env file outside the repository.
+The chart deploys the API and can optionally create a k6 Job. PostgreSQL, an EVM JSON-RPC endpoint, and an OTLP collector are external to the chart and must be reachable from the cluster. The chart does not apply SQL migrations; apply the SQL files in `infra/postgres/migrations/` out of band, for example with `scripts/migrate.sh` using the target database URL, before deploying. Create the chart's referenced Secret in the same Kubernetes namespace as the Helm release; it must contain `database-url`, `evm-rpc-url`, and `api-key`. Keep the env file outside the repository.
 
 ```sh
 kubectl create namespace payments --dry-run=client -o yaml | kubectl apply -f -

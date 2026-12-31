@@ -15,7 +15,8 @@ const (
 )
 
 type Payment struct {
-	ID               uuid.UUID `gorm:"type:uuid;primaryKey"`
+	ID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	// IdempotencyKey is an internal per-creation token; client keys live in idempotency_keys.
 	IdempotencyKey   string    `gorm:"size:128;not null;uniqueIndex"`
 	ChainID          uint64    `gorm:"not null;index"`
 	PayerAddress     string    `gorm:"size:42;not null;index"`

@@ -8,3 +8,4 @@ fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$script_dir/../infra/postgres/migrations/001_create_payments.sql"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$script_dir/../infra/postgres/migrations/002_idempotency.sql"

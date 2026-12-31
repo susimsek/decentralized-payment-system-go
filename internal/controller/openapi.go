@@ -11,7 +11,7 @@ var commonProblemResponses = map[string]struct {
 	name, description string
 	status            int
 }{
-	"400": {"BadRequest", "Malformed request.", http.StatusBadRequest},
+	"400": {"BadRequest", "Malformed or invalid request.", http.StatusBadRequest},
 	"401": {"Unauthorized", "Authentication is required.", http.StatusUnauthorized},
 	"404": {"PaymentNotFound", "Payment not found.", http.StatusNotFound},
 }
@@ -35,6 +35,16 @@ func addDefaultProblem(_ *huma.OpenAPI, operation *huma.Operation) {
 func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 	addDefaultProblem(openapi, operation)
 	operation.Parameters = append(operation.Parameters, &huma.Param{Ref: "#/components/parameters/AcceptLanguage"})
+	if operation.OperationID == "createPayment" || operation.OperationID == "submitPaymentTransaction" {
+		for _, code := range []string{"200", "201", "409"} {
+			if response := operation.Responses[code]; response != nil && response.Ref == "" {
+				if response.Headers == nil {
+					response.Headers = make(map[string]*huma.Param)
+				}
+				response.Headers["Idempotent-Replayed"] = &huma.Param{Description: "True when the stored first response is replayed.", Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
+			}
+		}
+	}
 	for code, response := range operation.Responses {
 		if response == nil || response.Ref != "" {
 			continue

@@ -12,6 +12,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
       - ./infra/postgres/migrations/001_create_payments.sql:/docker-entrypoint-initdb.d/001_create_payments.sql:ro
+      - ./infra/postgres/migrations/002_idempotency.sql:/docker-entrypoint-initdb.d/002_idempotency.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 2s

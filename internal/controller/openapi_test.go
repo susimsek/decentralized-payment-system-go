@@ -68,6 +68,44 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 	}
 }
 
+func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
+	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name, In string
+				Required bool
+			} `json:"parameters"`
+			Responses map[string]struct {
+				Headers map[string]json.RawMessage `json:"headers"`
+			} `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []struct{ path, status string }{{"/v1/payments", "201"}, {"/v1/payments/{id}/transaction", "200"}} {
+		op := doc.Paths[route.path]["post"]
+		found := false
+		for _, param := range op.Parameters {
+			if param.Name == "Idempotency-Key" && param.In == "header" {
+				found = true
+				if param.Required {
+					t.Errorf("%s key is required", route.path)
+				}
+			}
+		}
+		if !found || len(op.Responses[route.status].Headers["Idempotent-Replayed"]) == 0 {
+			t.Errorf("%s missing idempotency documentation", route.path)
+		}
+	}
+}
+
 func TestAddDefaultProblemPreservesExplicitResponses(t *testing.T) {
 	explicit := &huma.Response{Description: "Custom default"}
 	serverError := &huma.Response{Description: "Explicit server error"}

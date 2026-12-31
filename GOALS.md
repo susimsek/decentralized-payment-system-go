@@ -20,7 +20,7 @@ The project also provides a repeatable performance and operations environment fo
 ## Acceptance criteria
 
 - Payment amounts are positive base-10 integer strings in the native asset's smallest unit; no floating-point amount enters the API, persistence, telemetry, or k6 checks.
-- Repeating an intent request with the same idempotency key and same parameters returns the existing payment. Reusing the key with different parameters is a conflict, including under concurrent requests.
+- Within 24 hours, repeating a keyed POST with the same method, target and body replays the first response. Reusing the key with a different request returns 400; a matching in-progress request returns 409. Payment changes and their stored response commit atomically.
 - A transaction hash is unique and is attached only after RPC verification establishes the configured chain, expected payer, recipient, exact value, and no contract calldata.
 - State transitions and append-only payment events are recorded atomically. Transaction submission alone does not mark a payment as confirmed.
 - Only a successful receipt meeting the configured confirmation policy becomes confirmed. Failed receipts remain failed. Temporary RPC errors do not produce a payment failure. A missing or changed confirmed receipt is recorded as a reorg and is reconciled again.

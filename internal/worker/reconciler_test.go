@@ -19,7 +19,7 @@ type workerStore struct {
 	err    error
 }
 
-func (s *workerStore) Create(context.Context, *entity.Payment) error { return nil }
+func (s *workerStore) Create(context.Context, *entity.Payment) (bool, error) { return true, nil }
 func (s *workerStore) Get(context.Context, uuid.UUID) (entity.Payment, error) {
 	return entity.Payment{}, gorm.ErrRecordNotFound
 }

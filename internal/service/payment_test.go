@@ -43,18 +43,19 @@ func newPaymentStore() *paymentStore {
 	return &paymentStore{payments: make(map[uuid.UUID]entity.Payment), keys: make(map[string]uuid.UUID), hashes: make(map[string]uuid.UUID)}
 }
 
-func (s *paymentStore) Create(_ context.Context, payment *entity.Payment) error {
+func (s *paymentStore) Create(_ context.Context, payment *entity.Payment) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.createErr != nil {
-		return s.createErr
+		return false, s.createErr
 	}
-	if _, exists := s.keys[payment.IdempotencyKey]; exists {
-		return gorm.ErrDuplicatedKey
+	if id, exists := s.keys[payment.IdempotencyKey]; exists {
+		*payment = s.payments[id]
+		return false, nil
 	}
 	s.payments[payment.ID] = *payment
 	s.keys[payment.IdempotencyKey] = payment.ID
-	return nil
+	return true, nil
 }
 
 func (s *paymentStore) Get(_ context.Context, id uuid.UUID) (entity.Payment, error) {
@@ -191,6 +192,13 @@ func TestCreateIsIdempotentAndRejectsChangedInput(t *testing.T) {
 	if replay.ID != first.ID || store.count() != 1 {
 		t.Fatalf("replay = %s, stored payments = %d; want original payment %s and one record", replay.ID, store.count(), first.ID)
 	}
+	updated := store.payments[first.ID]
+	updated.Status = entity.PaymentConfirmed
+	store.payments[first.ID] = updated
+	replay, err = application.Create(context.Background(), input)
+	if err != nil || replay.ID != first.ID || replay.Status != entity.PaymentConfirmed {
+		t.Fatalf("updated replay = %#v, %v", replay, err)
+	}
 
 	input.AmountWei = "2000000000000000"
 	if _, err := application.Create(context.Background(), input); !errors.Is(err, ErrConflict) {
@@ -221,6 +229,49 @@ func TestCreateConcurrentSameKeyReturnsOnePayment(t *testing.T) {
 	}
 	if first.payment.ID != second.payment.ID || store.count() != 1 {
 		t.Fatalf("concurrent IDs = %s, %s; stored payments = %d, want one shared payment", first.payment.ID, second.payment.ID, store.count())
+	}
+}
+
+func TestCreateConcurrentDifferentInputsRejectsOneRequest(t *testing.T) {
+	store := newPaymentStore()
+	store.barrier = true
+	store.ready = make(chan struct{})
+	application := NewPayments(store, &chainClient{}, 31337, 2)
+	results := make(chan error, 2)
+	for _, amount := range []string{"100", "200"} {
+		go func() {
+			_, err := application.Create(context.Background(), CreatePayment{IdempotencyKey: "payment-key-concurrent", Payer: testPayer, Recipient: testRecipient, AmountWei: amount})
+			results <- err
+		}()
+	}
+	first, second := <-results, <-results
+	firstSucceeded := first == nil && errors.Is(second, ErrConflict)
+	secondSucceeded := second == nil && errors.Is(first, ErrConflict)
+	if (!firstSucceeded && !secondSucceeded) || store.count() != 1 {
+		t.Fatalf("concurrent results = %v, %v; count = %d", first, second, store.count())
+	}
+}
+
+type ambiguousCommitStore struct{ *paymentStore }
+
+func (s *ambiguousCommitStore) Create(ctx context.Context, payment *entity.Payment) (bool, error) {
+	if _, err := s.paymentStore.Create(ctx, payment); err != nil {
+		return false, err
+	}
+	return false, errors.New("commit response lost")
+}
+
+func TestCreateRecoversCommittedPaymentAfterAmbiguousError(t *testing.T) {
+	store := &ambiguousCommitStore{newPaymentStore()}
+	application := NewPayments(store, &chainClient{}, 31337, 2)
+	input := CreatePayment{IdempotencyKey: "payment-key-ambiguous", Payer: testPayer, Recipient: testRecipient, AmountWei: "100"}
+	first, err := application.Create(context.Background(), input)
+	if err != nil {
+		t.Fatalf("recover committed payment: %v", err)
+	}
+	replay, err := application.Create(context.Background(), input)
+	if err != nil || first.ID != replay.ID || store.count() != 1 {
+		t.Fatalf("first = %#v, replay = %#v, err = %v", first, replay, err)
 	}
 }
 

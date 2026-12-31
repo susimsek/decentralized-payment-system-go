@@ -81,6 +81,7 @@ export function paymentJourney() {
     const replayBody = jsonOrNull(replay);
     const replayOK = check(replay, {
       'idempotent replay returns success': (response) => response.status === 201,
+      'idempotent replay is marked': (response) => response.headers['Idempotent-Replayed']?.[0] === 'true',
       'idempotent replay returns same payment': () => replayBody?.id === paymentID,
     });
     recordOperation(operationMetrics.replay, replay, replayOK);

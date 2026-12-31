@@ -143,6 +143,16 @@ func runWith(deps startupDependencies) error {
 	defer chainClient.Close()
 
 	payments := service.NewPayments(repository.NewPayments(db), chainClient, settings.EVMChainID, settings.Confirmations)
+	idempotencyService := service.NewIdempotency(repository.NewIdempotency(db))
+	prunerDone := make(chan struct{})
+	go func() {
+		defer close(prunerDone)
+		idempotencyService.RunPruner(ctx)
+	}()
+	defer func() {
+		stop()
+		<-prunerDone
+	}()
 	reconciler := worker.NewReconciler(payments, settings.ReconcileInterval, logger)
 	workerDone := make(chan struct{})
 	go func() {
@@ -163,7 +173,7 @@ func runWith(deps startupDependencies) error {
 		}
 		return nil
 	}
-	app := controller.NewServer(payments, settings.APIKey, ready).Handler()
+	app := controller.NewServer(payments, settings.APIKey, ready, idempotencyService).Handler()
 	listenErr := make(chan error, 1)
 	go func() {
 		if err := deps.listen(app, ":"+settings.Port); err != nil && !errors.Is(err, http.ErrServerClosed) {

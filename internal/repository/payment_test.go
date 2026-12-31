@@ -74,11 +74,60 @@ func TestRepositoryCreateCommitsPaymentAndInitialEvent(t *testing.T) {
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: "create-payment-key", ChainID: 31337, PayerAddress: "payer", RecipientAddress: "recipient", AmountWei: "10", Status: entity.PaymentPending, CreatedAt: created, UpdatedAt: created}
 	mock.ExpectBegin()
-	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`INSERT INTO "payments".*ON CONFLICT \("idempotency_key"\) DO NOTHING`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectCommit()
-	if err := repository.Create(context.Background(), &payment); err != nil {
+	if created, err := repository.Create(context.Background(), &payment); err != nil || !created {
+		t.Fatalf("Create() = %v, %v", created, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRepositoryCreateReusesCommittedPayment(t *testing.T) {
+	repository, mock := mockRepository(t)
+	existing := entity.Payment{ID: uuid.New(), IdempotencyKey: "same-key", ChainID: 31337, PayerAddress: "payer", RecipientAddress: "recipient", AmountWei: "10", Status: entity.PaymentConfirmed}
+	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: existing.IdempotencyKey, Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments".*ON CONFLICT \("idempotency_key"\) DO NOTHING`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE idempotency_key = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(existing.IdempotencyKey, 1).WillReturnRows(paymentRows(existing))
+	mock.ExpectCommit()
+	created, err := repository.Create(context.Background(), &payment)
+	if err != nil || created || payment.ID != existing.ID || payment.Status != existing.Status {
+		t.Fatalf("Create() = %v, %v, payment = %#v", created, err, payment)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryCreateRollsBackWhenConflictLookupFails(t *testing.T) {
+	repository, mock := mockRepository(t)
+	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: "same-key", Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments".*ON CONFLICT \("idempotency_key"\) DO NOTHING`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE idempotency_key = \$1`).WithArgs(payment.IdempotencyKey, 1).WillReturnError(errors.New("lookup failed"))
+	mock.ExpectRollback()
+	created, err := repository.Create(context.Background(), &payment)
+	if err == nil || created {
+		t.Fatalf("Create() = %v, %v", created, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryCreateDoesNotReportSuccessOnCommitFailure(t *testing.T) {
+	repository, mock := mockRepository(t)
+	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: "commit-key", Status: entity.PaymentPending}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "payments".*ON CONFLICT \("idempotency_key"\) DO NOTHING`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
+	created, err := repository.Create(context.Background(), &payment)
+	if err == nil || created {
+		t.Fatalf("Create() = %v, %v", created, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -164,7 +213,7 @@ func TestRepositoryHelpersAndCreateRollback(t *testing.T) {
 	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(errors.New("event insert failed"))
 	mock.ExpectRollback()
-	if err := repository.Create(context.Background(), &payment); err == nil {
+	if _, err := repository.Create(context.Background(), &payment); err == nil {
 		t.Fatal("Create() succeeded after event insert failure")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -175,7 +224,7 @@ func TestRepositoryHelpersAndCreateRollback(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnError(errors.New("payment insert failed"))
 	mock.ExpectRollback()
-	if err := repository.Create(context.Background(), &payment); err == nil {
+	if _, err := repository.Create(context.Background(), &payment); err == nil {
 		t.Fatal("Create() succeeded after payment insert failure")
 	}
 

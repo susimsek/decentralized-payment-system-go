@@ -34,10 +34,14 @@ func newControllerStore() *controllerStore {
 	return &controllerStore{payments: make(map[uuid.UUID]entity.Payment), keys: make(map[string]uuid.UUID)}
 }
 
-func (s *controllerStore) Create(_ context.Context, payment *entity.Payment) error {
+func (s *controllerStore) Create(_ context.Context, payment *entity.Payment) (bool, error) {
+	if id, exists := s.keys[payment.IdempotencyKey]; exists {
+		*payment = s.payments[id]
+		return false, nil
+	}
 	s.payments[payment.ID] = *payment
 	s.keys[payment.IdempotencyKey] = payment.ID
-	return nil
+	return true, nil
 }
 
 func (s *controllerStore) Get(_ context.Context, id uuid.UUID) (entity.Payment, error) {
@@ -219,6 +223,9 @@ func TestDependencyFailureStatuses(t *testing.T) {
 		{"postgres network failure", "postgresql", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, http.StatusServiceUnavailable},
 		{"postgres unavailable", "postgresql", testSQLState("57P03"), http.StatusServiceUnavailable},
 		{"postgres connection exception", "postgresql", testSQLState("08006"), http.StatusServiceUnavailable},
+		{"postgres lock timeout", "postgresql", testSQLState("55P03"), http.StatusServiceUnavailable},
+		{"postgres deadlock", "postgresql", testSQLState("40P01"), http.StatusServiceUnavailable},
+		{"postgres serialization failure", "postgresql", testSQLState("40001"), http.StatusServiceUnavailable},
 		{"postgres query error", "postgresql", testSQLState("42601"), http.StatusInternalServerError},
 		{"unknown dependency", "unknown", context.DeadlineExceeded, http.StatusInternalServerError},
 	} {
