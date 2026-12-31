@@ -105,7 +105,7 @@ func runWith(deps startupDependencies) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := shutdownTelemetry(shutdownCtx); err != nil {
-			diagnostic.Log(context.Background(), logger, "shut down telemetry failed", diagnostic.Wrap("telemetry", "shut down telemetry", err))
+			diagnostic.Log(shutdownCtx, logger, "shut down telemetry failed", diagnostic.Wrap("telemetry", "shut down telemetry", err))
 		}
 	}()
 	logger = slog.Default()
