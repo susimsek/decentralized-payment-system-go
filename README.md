@@ -135,7 +135,7 @@ Runtime packages are organized by responsibility under `internal/`: controllers 
 
 ## Observability
 
-The service sends metrics, traces, and logs to the configured OTLP collector. Grafana OTel LGTM is the local stack; the provisioned Go Fiber dashboard displays API and payment telemetry. Metric labels must remain bounded and must not contain payment IDs, addresses, or transaction hashes.
+The service sends metrics, traces, and logs to the configured OTLP collector. Grafana OTel LGTM is the local stack; the provisioned Go Fiber and k6 dashboards display API, payment, and load telemetry. Metric labels must remain bounded and must not contain payment IDs, addresses, or transaction hashes.
 
 Read [infra/observability/README.md](infra/observability/README.md) for local setup, dashboard provisioning, and interpretation limits.
 

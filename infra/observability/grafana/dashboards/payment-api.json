@@ -25,7 +25,7 @@
       "id": 2,
       "type": "timeseries",
       "title": "HTTP server p95 latency",
-      "description": "Server-side estimated p95 by bounded route.",
+      "description": "Server-side estimated p95 by bounded route. Client timing is available in the k6 dashboard.",
       "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [{ "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, http_route) (rate(http_server_request_duration_seconds_bucket{service_name=~\"decentralized-payment-api\"}[$__rate_interval])))", "legendFormat": "{{http_route}}" }],
