@@ -2,7 +2,12 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +17,369 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
+
+func TestAPIReferenceUsesGeneratedOpenAPI(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/docs", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || !strings.Contains(response.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("reference status=%d content-type=%q", response.StatusCode, response.Header.Get("Content-Type"))
+	}
+	document := html.UnescapeString(string(body))
+	hash := sha256.Sum256([]byte(referenceScript))
+	allowedScript := "'sha256-" + base64.StdEncoding.EncodeToString(hash[:]) + "'"
+	policy := response.Header.Get("Content-Security-Policy")
+	if !strings.Contains(policy, "script-src "+allowedScript+" ") || !strings.Contains(document, "<script>"+referenceScript+"</script>") {
+		t.Error("reference copy controls are not protected by the expected CSP hash")
+	}
+	for directive := range strings.SplitSeq(policy, ";") {
+		if strings.HasPrefix(strings.TrimSpace(directive), "script-src ") && strings.Contains(directive, "'unsafe-inline'") {
+			t.Error("reference CSP permits arbitrary inline scripts")
+		}
+	}
+	for _, expected := range []string{`id="api-reference"`, `data-url="/openapi.json"`, `@scalar/api-reference`, `"layout":"modern"`, `"customCss":`, `"defaultHttpClient":{"clientKey":"curl","targetKey":"shell"}`, `"hideClientButton":true`, `"persistAuth":false`, `"telemetry":false`} {
+		if !strings.Contains(document, expected) {
+			t.Errorf("reference missing %q", expected)
+		}
+	}
+}
+
+func TestOpenAPIReferenceIntroduction(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Info struct {
+			Description string `json:"description"`
+		} `json:"info"`
+		Servers []struct {
+			URL string `json:"url"`
+		} `json:"servers"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Servers) != 1 || doc.Servers[0].URL != "/" {
+		t.Fatalf("OpenAPI servers = %#v, want the current origin", doc.Servers)
+	}
+	if strings.Contains(doc.Info.Description, "## Expanding responses") {
+		t.Error("reference includes an unsupported operation")
+	}
+	for _, heading := range []string{"Introduction", "Authentication", "Errors", "Idempotent requests", "Pagination", "Request IDs", "Versioning", "Enums", "Payment lifecycle"} {
+		_, section, found := strings.Cut(doc.Info.Description, "## "+heading+"\n")
+		if !found {
+			t.Errorf("reference introduction missing %q", heading)
+			continue
+		}
+		section, _, _ = strings.Cut(section, "\n## ")
+		if !strings.Contains(section, "\n    ") {
+			t.Errorf("reference section %q has no example", heading)
+		}
+	}
+}
+
+func TestReferenceDocumentsProblemAttributesAndAuthentication(t *testing.T) {
+	for _, field := range []string{"type", "title", "status", "detail", "code", "timestamp", "violations"} {
+		if !strings.Contains(referenceIntroduction, "| `"+field+"` |") {
+			t.Errorf("reference missing Problem attribute %q", field)
+		}
+	}
+	_, violations, found := strings.Cut(referenceIntroduction, "**Violation attributes**")
+	if !found {
+		t.Fatal("reference missing violation attributes")
+	}
+	violations, _, _ = strings.Cut(violations, "**HTTP status codes**")
+	for _, field := range []string{"field", "code", "message"} {
+		if !strings.Contains(violations, "| `"+field+"` |") {
+			t.Errorf("reference missing violation attribute %q", field)
+		}
+	}
+	for _, term := range []string{"bearerAuth", "Bearer Token", "Test Request", "Send Request"} {
+		if !strings.Contains(referenceIntroduction, term) {
+			t.Errorf("reference missing %q", term)
+		}
+	}
+}
+
+func TestReferenceDocumentsErrorAndViolationCodes(t *testing.T) {
+	_, errorTable, found := strings.Cut(referenceIntroduction, "**Error codes**")
+	if !found {
+		t.Fatal("reference missing error codes")
+	}
+	errorTable, violationTable, found := strings.Cut(errorTable, "**Violation codes**")
+	if !found {
+		t.Fatal("reference missing violation codes")
+	}
+	violationTable, _, _ = strings.Cut(violationTable, "## Idempotent requests")
+	for _, code := range []string{"API_KEY_MISSING", "API_KEY_INVALID", "API_KEY_EXPIRED", "PERMISSION_DENIED", "TESTMODE_CHARGES_ONLY", "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_KEY_IN_USE", "PAYMENT_EXPIRED", "PAYMENT_UNEXPECTED_STATE", "TRANSACTION_NOT_FOUND", "TRANSACTION_ALREADY_USED", "TREASURY_NOT_SET", "TREASURY_DESTINATION_MISMATCH", "TREASURY_CHALLENGE_INVALID", "TREASURY_CHALLENGE_EXPIRED", "TREASURY_CHALLENGE_USED", "TREASURY_PROOF_INVALID", "TREASURY_CHANGE_PENDING", "TREASURY_UNCHANGED", "TREASURY_UNEXPECTED_STATE", "API_KEY_INACTIVE", "LAST_API_KEY", "SIGNATURE_INVALID", "SIGNATURE_REPLAYED", "CHAIN_FROZEN", "CHAIN_UNAVAILABLE", "RATE_LIMIT", "INTERNAL_ERROR", "SERVICE_UNAVAILABLE", "VALIDATION_ERROR"} {
+		if !strings.Contains(errorTable, "`"+code+"`") {
+			t.Errorf("error table missing %s", code)
+		}
+	}
+	for _, code := range []string{"REQUIRED", "EMPTY", "INVALID_VALUE", "AMOUNT_TOO_SMALL", "AMOUNT_TOO_LARGE"} {
+		if !strings.Contains(violationTable, "| `"+code+"` |") {
+			t.Errorf("violation table missing %s", code)
+		}
+	}
+}
+
+func TestOpenAPIOperationErrorDescriptions(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]struct {
+				Description string `json:"description"`
+			} `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, method, status, code string }{
+		{"/v1/payments", "post", "400", "TREASURY_NOT_SET"},
+		{"/v1/payments/{id}/transaction", "post", "400", "PAYMENT_EXPIRED"},
+		{"/v1/payments/{id}/transaction", "post", "503", "CHAIN_UNAVAILABLE"},
+		{"/v1/payments", "post", "409", "IDEMPOTENCY_KEY_IN_USE"},
+		{"/v1/payments/{id}/replacement", "post", "400", "IDEMPOTENCY_KEY_REUSED"},
+		{"/v1/payments/{id}/replacement", "post", "409", "IDEMPOTENCY_KEY_IN_USE"},
+		{"/v1/api_keys/{id}/roll", "post", "400", "API_KEY_INACTIVE"},
+		{"/v1/treasuries", "post", "400", "TREASURY_CHALLENGE_USED"},
+	} {
+		if got := doc.Paths[tc.path][tc.method].Responses[tc.status].Description; !strings.Contains(got, tc.code) {
+			t.Errorf("%s %s %s description %q missing %s", tc.method, tc.path, tc.status, got, tc.code)
+		}
+	}
+}
+
+func TestOpenAPIErrorResponsesHaveRealisticExamples(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	type exampleResponse struct {
+		Ref     string `json:"$ref"`
+		Content map[string]struct {
+			Example  map[string]any `json:"example"`
+			Examples map[string]struct {
+				Value map[string]any `json:"value"`
+			} `json:"examples"`
+		} `json:"content"`
+	}
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]exampleResponse `json:"responses"`
+		} `json:"paths"`
+		Components struct {
+			Responses map[string]exampleResponse `json:"responses"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for path, methods := range doc.Paths {
+		for method, operation := range methods {
+			for status, response := range operation.Responses {
+				if status != "default" && (len(status) != 3 || status[0] < '4') {
+					continue
+				}
+				if name, ok := strings.CutPrefix(response.Ref, "#/components/responses/"); ok {
+					response = doc.Components.Responses[name]
+				}
+				media := response.Content[problemMediaType]
+				examples := []map[string]any{}
+				if media.Example != nil {
+					examples = append(examples, media.Example)
+				}
+				for _, example := range media.Examples {
+					examples = append(examples, example.Value)
+				}
+				if len(examples) == 0 {
+					t.Errorf("%s %s %s has no Problem example", method, path, status)
+				}
+				for _, example := range examples {
+					wantStatus := status
+					if status == "default" {
+						wantStatus = "500"
+					}
+					if fmt.Sprint(example["status"]) != wantStatus || example["type"] != "about:blank" {
+						t.Errorf("%s %s %s invalid example: %#v", method, path, status, example)
+					}
+					for _, field := range []string{"code", "title", "detail", "timestamp"} {
+						if value, ok := example[field].(string); !ok || value == "" {
+							t.Errorf("%s %s %s missing example %s: %#v", method, path, status, field, example)
+						}
+					}
+					if _, extra := example["additionalProperty"]; extra {
+						t.Errorf("%s %s %s has a placeholder property", method, path, status)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestOpenAPIProblemAttributeDescriptions(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]struct {
+					Description string `json:"description"`
+				} `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for schema, fields := range map[string][]string{
+		"Problem":   {"type", "title", "status", "detail", "code", "timestamp", "violations"},
+		"Violation": {"field", "code", "message"},
+	} {
+		for _, field := range fields {
+			if doc.Components.Schemas[schema].Properties[field].Description == "" {
+				t.Errorf("%s.%s is missing a description", schema, field)
+			}
+		}
+	}
+}
+
+func TestOpenAPIPaymentFieldDescriptions(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]struct {
+					Description string `json:"description"`
+				} `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for schema, fields := range map[string][]string{
+		"PaymentInputBody": {"payerAddress", "recipientAddress", "amountWei"},
+		"PaymentResponse":  {"id", "chainId", "payerAddress", "recipientAddress", "amountWei", "status", "finalized", "transactionHash", "expiresAt", "createdAt", "updatedAt"},
+	} {
+		for _, field := range fields {
+			if doc.Components.Schemas[schema].Properties[field].Description == "" {
+				t.Errorf("%s.%s is missing a description", schema, field)
+			}
+		}
+	}
+}
+
+func TestOpenAPIRequestExamplesMatchBodySchemas(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			RequestBody struct {
+				Content map[string]struct {
+					Example map[string]any `json:"example"`
+					Schema  struct {
+						Ref string `json:"$ref"`
+					} `json:"schema"`
+				} `json:"content"`
+			} `json:"requestBody"`
+		} `json:"paths"`
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+				Required   []string                   `json:"required"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for path, methods := range doc.Paths {
+		for method, operation := range methods {
+			media, ok := operation.RequestBody.Content["application/json"]
+			if !ok {
+				continue
+			}
+			if len(media.Example) == 0 {
+				t.Errorf("%s %s has no request example", method, path)
+				continue
+			}
+			name := strings.TrimPrefix(media.Schema.Ref, "#/components/schemas/")
+			schema, ok := doc.Components.Schemas[name]
+			if !ok {
+				t.Errorf("%s %s has an unresolved request schema %q", method, path, media.Schema.Ref)
+				continue
+			}
+			for field := range media.Example {
+				if _, ok := schema.Properties[field]; !ok {
+					t.Errorf("%s %s example includes undocumented field %q", method, path, field)
+				}
+			}
+			for _, field := range schema.Required {
+				if _, ok := media.Example[field]; !ok {
+					t.Errorf("%s %s example omits required field %q", method, path, field)
+				}
+			}
+		}
+	}
+}
+
+func TestOpenAPIPaymentExampleMatchesPendingState(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]struct {
+					Examples []any `json:"examples"`
+				} `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	properties := doc.Components.Schemas["PaymentResponse"].Properties
+	finalized, amount := properties["finalized"].Examples, properties["amountWei"].Examples
+	if len(finalized) != 1 || finalized[0] != false || len(amount) != 1 || amount[0] != "1000000000000000000" {
+		t.Fatalf("payment examples: finalized = %v, amount = %v", finalized, amount)
+	}
+}
 
 func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
@@ -66,6 +434,24 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 		for _, code := range append([]string{route.success}, route.errors...) {
 			if len(responses[code]) == 0 {
 				t.Errorf("%s %s missing response %s", route.method, route.path, code)
+			}
+		}
+	}
+	for path, methods := range doc.Paths {
+		for method, operation := range methods {
+			if _, exists := operation.Responses["500"]; exists {
+				t.Errorf("%s %s has a redundant 500 response", method, path)
+			}
+			if len(operation.Responses["default"]) == 0 {
+				t.Errorf("%s %s is missing its default response", method, path)
+			}
+			if raw, exists := operation.Responses["503"]; exists {
+				var unavailable struct {
+					Headers map[string]json.RawMessage `json:"headers"`
+				}
+				if err := json.Unmarshal(raw, &unavailable); err != nil || len(unavailable.Headers["Retry-After"]) == 0 {
+					t.Errorf("%s %s 503 missing Retry-After: %s", method, path, raw)
+				}
 			}
 		}
 	}
@@ -192,8 +578,9 @@ func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 	var doc struct {
 		Paths map[string]map[string]struct {
 			Parameters []struct {
-				Name, In string
-				Required bool
+				Name, In, Description string
+				Required              bool
+				Schema                struct{ Description string } `json:"schema"`
 			} `json:"parameters"`
 			Responses map[string]struct {
 				Headers map[string]json.RawMessage `json:"headers"`
@@ -211,6 +598,9 @@ func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 				found = true
 				if param.Required {
 					t.Errorf("%s key is required", route.path)
+				}
+				if param.Schema.Description != "" && strings.Contains(param.Description, param.Schema.Description) {
+					t.Errorf("%s key description is duplicated in its schema", route.path)
 				}
 			}
 		}
@@ -317,6 +707,8 @@ func assertOtherValidationExamples(t *testing.T, app *fiber.App, doc openAPIDocu
 	}{
 		{"/v1/payments/{id}", "get", "/v1/payments/not-a-uuid", ""},
 		{"/v1/payments/{id}/transaction", "post", "/v1/payments/00000000-0000-0000-0000-000000000001/transaction", `{"transactionHash":"0x` + strings.Repeat("z", 64) + `"}`},
+		{"/v1/api_keys", "get", "/v1/api_keys?limit=0", ""},
+		{"/v1/treasuries", "get", "/v1/treasuries?chainId=0", ""},
 	} {
 		var validation struct {
 			Content map[string]struct {
@@ -385,11 +777,15 @@ func assertLanguageAndResponses(t *testing.T, doc openAPIDocument) {
 
 func TestCustomizeOperationPreservesCustomResponses(t *testing.T) {
 	custom := &huma.Response{Description: "Custom", Content: map[string]*huma.MediaType{"application/problem+json": {Schema: &huma.Schema{Ref: "#/components/schemas/Problem"}}}}
-	op := &huma.Operation{OperationID: "createPayment", Responses: map[string]*huma.Response{"400": custom}}
+	serverError := &huma.Response{Description: "Custom server error"}
+	op := &huma.Operation{OperationID: "createPayment", Responses: map[string]*huma.Response{"400": custom, "500": serverError}}
 	api := &huma.OpenAPI{Components: &huma.Components{Responses: map[string]*huma.Response{}}}
 	customizeOperation(api, op)
 	if op.Responses["400"] != custom {
 		t.Fatal("custom 400 response was replaced")
+	}
+	if op.Responses["500"] != serverError {
+		t.Fatal("custom 500 response was removed")
 	}
 }
 
@@ -401,6 +797,9 @@ func TestOpenAPIDocumentsAPIKeyErrorCodes(t *testing.T) {
 	}
 	defer func() { _ = response.Body.Close() }()
 	var doc struct {
+		Info struct {
+			Description string `json:"description"`
+		} `json:"info"`
 		Components struct {
 			Responses map[string]struct {
 				Description string `json:"description"`
@@ -419,14 +818,27 @@ func TestOpenAPIDocumentsAPIKeyErrorCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	description := doc.Components.Responses["Unauthorized"].Description
-	for _, code := range []string{"API_KEY_MISSING", "API_KEY_INVALID", "API_KEY_EXPIRED", "SIGNATURE_INVALID", "SIGNATURE_REPLAYED"} {
-		if !strings.Contains(description, code) {
-			t.Errorf("401 description missing %s: %q", code, description)
+	if description != "Authentication failed." {
+		t.Errorf("401 description = %q", description)
+	}
+	for _, entry := range []struct{ response, code string }{
+		{"Unauthorized", "API_KEY_MISSING"}, {"Unauthorized", "API_KEY_INVALID"}, {"Unauthorized", "API_KEY_EXPIRED"},
+		{"OperatorUnauthorized", "SIGNATURE_INVALID"}, {"OperatorUnauthorized", "SIGNATURE_REPLAYED"},
+	} {
+		code := entry.code
+		if !strings.Contains(doc.Info.Description, code) {
+			t.Errorf("error reference missing %s", code)
 		}
-		example := doc.Components.Responses["Unauthorized"].Content["application/problem+json"].Examples[code].Value
+		example := doc.Components.Responses[entry.response].Content["application/problem+json"].Examples[code].Value
 		if example.Code != code || example.Status != http.StatusUnauthorized {
 			t.Errorf("401 example %s = %#v", code, example)
 		}
+	}
+	if _, exists := doc.Components.Responses["Unauthorized"].Content[problemMediaType].Examples["SIGNATURE_INVALID"]; exists {
+		t.Error("merchant authentication includes an operator signature example")
+	}
+	if _, exists := doc.Components.Responses["OperatorUnauthorized"].Content[problemMediaType].Examples["API_KEY_INVALID"]; exists {
+		t.Error("operator authentication includes a merchant key example")
 	}
 }
 
@@ -523,11 +935,11 @@ func TestOpenAPIDocumentsPermissionDenied(t *testing.T) {
 	for _, path := range []string{"/v1/payments", "/v1/api_keys", "/v1/treasuries/challenge"} {
 		result := doc.Paths[path]["post"].Responses["403"]
 		example := result.Content["application/problem+json"].Examples["permissionDenied"].Value
-		if !strings.Contains(result.Description, "PERMISSION_DENIED") || example.Code != "PERMISSION_DENIED" || example.Status != http.StatusForbidden {
+		if result.Description != "Access denied." || example.Code != "PERMISSION_DENIED" || example.Status != http.StatusForbidden {
 			t.Errorf("%s: description %q example %+v", path, result.Description, example)
 		}
 		liveExample := result.Content["application/problem+json"].Examples["testmodeChargesOnly"].Value
-		if !strings.Contains(result.Description, "TESTMODE_CHARGES_ONLY") || liveExample.Code != "TESTMODE_CHARGES_ONLY" || liveExample.Status != http.StatusForbidden {
+		if liveExample.Code != "TESTMODE_CHARGES_ONLY" || liveExample.Status != http.StatusForbidden {
 			t.Errorf("%s: description %q live example %+v", path, result.Description, liveExample)
 		}
 	}

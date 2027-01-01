@@ -20,7 +20,7 @@ type depositListOutput struct {
 		Data    []entity.PaymentDeposit `json:"data"`
 		Page    int                     `json:"page"`
 		Size    int                     `json:"size"`
-		HasMore bool                    `json:"hasMore"`
+		HasMore bool                    `json:"hasMore" doc:"Whether another page of transfers is available."`
 	}
 }
 
@@ -28,7 +28,7 @@ func (s *Server) registerDepositOperations(api huma.API) {
 	huma.Register(api, huma.Operation{
 		OperationID: "listPaymentDeposits", Method: http.MethodGet, Path: "/v1/payments/{id}/deposits",
 		Summary: "List finalized transfers to a payment address", Tags: []string{"Payments"},
-		Description: "Lists finalized native transfers separately, including unmatched and later transfers. Classification does not imply funds reached the treasury.",
+		Description: "Lists finalized native transfers separately, including unmatched and later transfers. Use zero-based page and size to paginate. Classification does not imply funds reached the treasury.",
 		Security:    []map[string][]string{{"bearerAuth": {}}}, Errors: []int{400, 401, 403, 404, 422, 503},
 	}, s.listPaymentDeposits)
 }

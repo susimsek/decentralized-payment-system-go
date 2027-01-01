@@ -129,8 +129,8 @@ func NewServer(payments *service.Payments, auth Authenticator, ready DependencyP
 type PaymentInput struct {
 	IdempotencyKey string `header:"Idempotency-Key" doc:"Optional request key; matching retries replay the first response for 24 hours."`
 	Body           struct {
-		PayerAddress     string `json:"payerAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x1111111111111111111111111111111111111111"`
-		RecipientAddress string `json:"recipientAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x2222222222222222222222222222222222222222"`
+		PayerAddress     string `json:"payerAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x1111111111111111111111111111111111111111" doc:"Expected sender address for the native-asset transfer."`
+		RecipientAddress string `json:"recipientAddress" minLength:"42" maxLength:"42" pattern:"^0x[0-9a-fA-F]{40}$" example:"0x2222222222222222222222222222222222222222" doc:"Active treasury address for the selected account, mode, and network."`
 		AmountWei        string `json:"amountWei" minLength:"1" maxLength:"78" pattern:"^[1-9][0-9]*$" example:"1000000000000000000" doc:"Canonical decimal wei from 1 through 115792089237316195423570985008687907853269984665640564039457584007913129639935 (uint256 maximum)."`
 	}
 }
@@ -168,21 +168,21 @@ type PaymentOutput struct {
 }
 
 type PaymentResponse struct {
-	ID                         uuid.UUID `json:"id" format:"uuid"`
-	ChainID                    uint64    `json:"chainId"`
-	PayerAddress               string    `json:"payerAddress"`
-	RecipientAddress           string    `json:"recipientAddress"`
+	ID                         uuid.UUID `json:"id" format:"uuid" doc:"Unique identifier of the payment intent."`
+	ChainID                    uint64    `json:"chainId" example:"31337" doc:"EVM chain identifier for this payment."`
+	PayerAddress               string    `json:"payerAddress" example:"0x1111111111111111111111111111111111111111" doc:"Expected sender address for the transfer."`
+	RecipientAddress           string    `json:"recipientAddress" example:"0x2222222222222222222222222222222222222222" doc:"Treasury address associated with the payment."`
 	DepositAddress             *string   `json:"depositAddress,omitempty" doc:"When discovery is enabled, send the native transfer to this isolated address, not recipientAddress."`
 	DepositFactory             *string   `json:"depositFactory,omitempty" doc:"Forwarder factory used for this payment; required for an external flush."`
 	DepositSalt                *string   `json:"depositSalt,omitempty" doc:"Public bytes32 salt for the forwarder and external flush."`
-	AmountWei                  string    `json:"amountWei"`
+	AmountWei                  string    `json:"amountWei" example:"1000000000000000000" doc:"Expected transfer amount as a decimal string in wei."`
 	Status                     string    `json:"status" enum:"pending,submitted,confirmed,failed,reorged,expired" doc:"Payment lifecycle status. A confirmed discovery payment is finalized at its deposit address; forwarding to the treasury is separate. Reorged indicates a finalized replacement that did not pay the intent."`
-	Finalized                  bool      `json:"finalized" doc:"True when both providers verified the receipt at an agreed finalized checkpoint; it does not indicate that a forwarder has been flushed to the treasury. For reorged payments this refers to the replacement transaction."`
-	TransactionHash            *string   `json:"transactionHash,omitempty"`
+	Finalized                  bool      `json:"finalized" example:"false" doc:"True when both providers verified the receipt at an agreed finalized checkpoint; it does not indicate that a forwarder has been flushed to the treasury. For reorged payments this refers to the replacement transaction."`
+	TransactionHash            *string   `json:"transactionHash,omitempty" doc:"Attached transaction hash, when available."`
 	ReplacementTransactionHash *string   `json:"replacementTransactionHash,omitempty" doc:"The current suggested replacement; it may be unverified while the payment is submitted."`
 	ExpiresAt                  time.Time `json:"expiresAt" format:"date-time" doc:"Payment deadline; discovered transfers qualify if included in the configured payment window."`
-	CreatedAt                  time.Time `json:"createdAt" format:"date-time"`
-	UpdatedAt                  time.Time `json:"updatedAt" format:"date-time"`
+	CreatedAt                  time.Time `json:"createdAt" format:"date-time" doc:"UTC time at which the payment was created."`
+	UpdatedAt                  time.Time `json:"updatedAt" format:"date-time" doc:"UTC time at which the payment was last updated."`
 }
 
 func (s *Server) requireOperator(c fiber.Ctx) error {
@@ -409,6 +409,7 @@ func (s *Server) Handler() *fiber.App {
 		}
 		return err
 	})
+	app.Use("/docs", enhanceReference)
 	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
 	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
 		Probe: func(c fiber.Ctx) bool {
@@ -434,6 +435,17 @@ func (s *Server) Handler() *fiber.App {
 		app.Use("/v1", s.idempotencyMiddleware)
 	}
 	config := huma.DefaultConfig("Decentralized Payment API", "0.1.0")
+	config.Servers = []*huma.Server{{URL: "/"}}
+	config.DocsRenderer = huma.DocsRendererScalar
+	config.DocsRendererConfig = map[string]any{
+		"layout":             "modern",
+		"customCss":          referenceStyles,
+		"defaultHttpClient":  map[string]string{"targetKey": "shell", "clientKey": "curl"},
+		"hideClientButton":   true,
+		"persistAuth":        false,
+		"telemetry":          false,
+		"showDeveloperTools": "never",
+	}
 	config.AllowAdditionalPropertiesByDefault = true
 	config.CreateHooks = nil
 	config.Components.Responses = map[string]*huma.Response{
@@ -452,8 +464,13 @@ func (s *Server) Handler() *fiber.App {
 		},
 	}
 	config.OnAddOperation = append(config.OnAddOperation, customizeOperation)
-	config.Info.Description = "Creates and tracks non-custodial native-asset payments on one configured EVM network."
-	config.Tags = []*huma.Tag{{Name: "Payments", Description: "Payment intent and transaction lifecycle."}, {Name: "API keys", Description: "Account-scoped API key management."}}
+	config.Info.Description = referenceIntroduction
+	config.Tags = []*huma.Tag{
+		{Name: "Payments", Description: "Payment intents, transaction submission, and deposits."},
+		{Name: "Treasuries", Description: "Treasury ownership and account destinations."},
+		{Name: "API keys", Description: "Account-scoped API key management."},
+		{Name: "Operator", Description: "Signed operator account administration."},
+	}
 	config.Transformers = append(config.Transformers, func(ctx huma.Context, _ string, value any) (any, error) {
 		if problem, ok := value.(*Problem); ok {
 			localizeProblem(problem, humafiber.Unwrap(ctx))
@@ -499,7 +516,7 @@ func (s *Server) Handler() *fiber.App {
 		Summary: "Suggest a replacement transaction", Tags: []string{"Payments"},
 		Description: "Records one candidate for asynchronous verification. Payment status changes only after both providers independently verify the same sender, nonce, canonical receipt and finality. A matching successful replacement confirms the payment; a different or failed replacement marks it reorged.",
 		Security:    []map[string][]string{{"bearerAuth": {}}},
-		Errors:      []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusConflict, http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusServiceUnavailable},
 	}, s.suggestReplacement)
 	s.registerKeyOperations(api)
 	s.registerDepositOperations(api)

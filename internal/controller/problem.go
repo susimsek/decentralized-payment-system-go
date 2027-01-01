@@ -17,20 +17,20 @@ import (
 const errorMessagePrefix = "error."
 
 type Violation struct {
-	Field      string `json:"field"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
+	Field      string `json:"field" doc:"Name of the invalid field or parameter."`
+	Code       string `json:"code" doc:"Stable validation error code."`
+	Message    string `json:"message" doc:"Localized explanation of the field error."`
 	messageKey string `json:"-"`
 }
 
 type Problem struct {
-	Type       string      `json:"type"`
-	Title      string      `json:"title"`
-	Status     int         `json:"status"`
-	Detail     string      `json:"detail"`
-	Code       string      `json:"code"`
-	Timestamp  time.Time   `json:"timestamp"`
-	Violations []Violation `json:"violations,omitempty"`
+	Type       string      `json:"type" doc:"Problem type URI; this API uses about:blank."`
+	Title      string      `json:"title" doc:"Localized summary of the problem."`
+	Status     int         `json:"status" doc:"HTTP status code for the problem."`
+	Detail     string      `json:"detail" doc:"Localized explanation of the error."`
+	Code       string      `json:"code" doc:"Stable application error code."`
+	Timestamp  time.Time   `json:"timestamp" doc:"Time the problem was generated, in UTC."`
+	Violations []Violation `json:"violations,omitempty" doc:"Field validation errors, when present."`
 }
 
 func (p *Problem) Error() string             { return p.Detail }

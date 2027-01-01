@@ -23,15 +23,16 @@ A non-custodial Go API for creating and tracking native-asset payments on one co
 1. [Requirements](#requirements)
 2. [Project scope](#project-scope)
 3. [Run Locally](#run-locally)
-4. [Payment flow](#payment-flow)
-5. [Workload and interpretation](#workload-and-interpretation)
-6. [Application standards](#application-standards)
+4. [API reference](#api-reference)
+5. [Payment flow](#payment-flow)
+6. [Workload and interpretation](#workload-and-interpretation)
+7. [Application standards](#application-standards)
    - [Application technologies](#application-technologies)
-7. [Observability](#observability)
-8. [Quality and CI](#quality-and-ci)
-9. [Docker Compose Support](#docker-compose-support)
-10. [Helm](#helm)
-11. [Results](#results)
+8. [Observability](#observability)
+9. [Quality and CI](#quality-and-ci)
+10. [Docker Compose Support](#docker-compose-support)
+11. [Helm](#helm)
+12. [Results](#results)
 
 ## Requirements
 
@@ -71,6 +72,12 @@ go run ./cmd/payment-admin -name example-merchant
 ```
 
 Liveness is available at `GET /livez`; readiness at `GET /readyz` checks PostgreSQL and both configured EVM RPCs and their finalized checkpoint. The API listens on port `8080` by default. API requests require `Authorization: Bearer <API_KEY>`. See [scripts/README.md](scripts/README.md) for local environment setup and the optional benchmark runner.
+
+## API reference
+
+With the API running, open [the interactive API reference](http://localhost:8080/docs). It uses the generated [OpenAPI document](http://localhost:8080/openapi.json) to show operations, schemas, examples and error responses. Select an operation and **Test Request** to enter parameters, a Bearer API key and a request body, then inspect the response. Operator operations require their signed headers as described in the reference.
+
+Requests execute against the selected API instance and can change its data. The reference loads the Scalar interface from a CDN; API requests are sent from the browser to the API instance. Authentication is not persisted across page reloads.
 
 ## Payment flow
 

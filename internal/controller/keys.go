@@ -17,9 +17,9 @@ const apiKeysTag = "API keys"
 type createKeyInput struct {
 	IdempotencyKey string `header:"Idempotency-Key"`
 	Body           struct {
-		Name        string          `json:"name,omitempty" maxLength:"255"`
-		Type        tenancy.KeyKind `json:"type,omitempty" enum:"secret,restricted"`
-		Permissions []string        `json:"permissions,omitempty"`
+		Name        string          `json:"name,omitempty" maxLength:"255" doc:"Optional name for the API key."`
+		Type        tenancy.KeyKind `json:"type,omitempty" enum:"secret,restricted" doc:"Key type; defaults to secret when omitted."`
+		Permissions []string        `json:"permissions,omitempty" doc:"Permissions for a restricted key; secret keys do not take permissions."`
 	}
 }
 
@@ -30,7 +30,7 @@ type rollKeyInput struct {
 	ID             string `path:"id" format:"uuid"`
 	IdempotencyKey string `header:"Idempotency-Key"`
 	Body           struct {
-		ExpiresIn int64 `json:"expiresIn" minimum:"0" maximum:"604800"`
+		ExpiresIn int64 `json:"expiresIn" minimum:"0" maximum:"604800" doc:"Seconds before the old key expires; zero revokes it immediately. Rotating the current key requires at least 3600 seconds."`
 	}
 }
 type keyOutput struct{ Body tenancy.KeyView }
@@ -44,8 +44,8 @@ type keyDeleteOutput struct{}
 
 func (s *Server) registerKeyOperations(api huma.API) {
 	security := []map[string][]string{{"bearerAuth": {}}}
-	huma.Register(api, huma.Operation{OperationID: "listAPIKeys", Method: http.MethodGet, Path: "/v1/api_keys", Summary: "List account API keys", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 503}}, s.listKeys)
-	huma.Register(api, huma.Operation{OperationID: "getAPIKey", Method: http.MethodGet, Path: "/v1/api_keys/{id}", Summary: "Get an account API key", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 404, 422, 503}}, s.getKey)
+	huma.Register(api, huma.Operation{OperationID: "listAPIKeys", Method: http.MethodGet, Path: "/v1/api_keys", Summary: "List account API keys", Description: "Returns keys for the current account and mode. Use limit, starting_after, or ending_before to paginate.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 503}}, s.listKeys)
+	huma.Register(api, huma.Operation{OperationID: "getAPIKey", Method: http.MethodGet, Path: "/v1/api_keys/{id}", Summary: "Get an account API key", Description: "Returns a key belonging to the current account and mode. Secret values are shown only on creation or rotation.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 404, 422, 503}}, s.getKey)
 	huma.Register(api, huma.Operation{OperationID: "createAPIKey", Method: http.MethodPost, Path: "/v1/api_keys", Summary: "Create an account API key", Description: "The secret is shown once; an idempotent replay omits it.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 409, 422, 503}}, s.createKey)
 	huma.Register(api, huma.Operation{OperationID: "rollAPIKey", Method: http.MethodPost, Path: "/v1/api_keys/{id}/roll", Summary: "Rotate an account API key", Description: "The new secret is shown once; an idempotent replay omits it. A revoked or already rotated key returns API_KEY_INACTIVE.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 404, 409, 422, 503}}, s.rollKey)
 	huma.Register(api, huma.Operation{OperationID: "revokeAPIKey", Method: http.MethodDelete, Path: "/v1/api_keys/{id}", Summary: "Revoke an account API key", Description: "Revoking the last non-expiring secret key returns LAST_API_KEY.", DefaultStatus: http.StatusNoContent, Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 404, 422, 503}}, s.revokeKey)

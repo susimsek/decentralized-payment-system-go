@@ -71,6 +71,28 @@ func TestDiscoveryHintRequiresWritePermissionAndOwnAccount(t *testing.T) {
 	}
 }
 
+func TestMissingAndForeignPaymentsShareNotFoundResponse(t *testing.T) {
+	store := &scopedControllerStore{&atomicControllerStore{controllerStore: newControllerStore()}}
+	owner, other, id := uuid.New(), uuid.New(), uuid.New()
+	store.payments[id] = entity.Payment{ID: id, AccountID: owner, Status: entity.PaymentPending}
+	auth := principalAuthenticator{"reader": {Scope: tenancy.Scope{AccountID: other}, KeyID: uuid.New(), Permissions: map[string]bool{"payments.read": true}}}
+	app := NewServer(service.NewPayments(store, &controllerChain{}, 1, 1), auth, func(context.Context) error { return nil }).Handler()
+	for _, paymentID := range []uuid.UUID{id, uuid.New()} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/payments/"+paymentID.String(), nil)
+		req.Header.Set("Authorization", "Bearer reader")
+		res, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var problem Problem
+		err = json.NewDecoder(res.Body).Decode(&problem)
+		_ = res.Body.Close()
+		if err != nil || res.StatusCode != http.StatusNotFound || problem.Code != "NOT_FOUND" || problem.Detail != "The requested resource was not found." {
+			t.Fatalf("not found response = %#v, status = %d, error = %v", problem, res.StatusCode, err)
+		}
+	}
+}
+
 func TestAccountAccessAndAuthorizationBeforeReplay(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 	store := &scopedControllerStore{&atomicControllerStore{controllerStore: newControllerStore(), keys: keys}}

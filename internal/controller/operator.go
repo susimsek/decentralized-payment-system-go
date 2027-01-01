@@ -82,7 +82,7 @@ func signatureProblem(err error) *Problem {
 func (s *Server) registerOperatorOperations(api huma.API) {
 	security := []map[string][]string{{"operatorSignature": {}}}
 	huma.Register(api, huma.Operation{OperationID: "operatorCreateAccount", Method: http.MethodPost, Path: "/v1/admin/accounts", Summary: "Create a merchant account", Description: "Requires an RFC 9421 operator signature; issued keys are shown once.", Tags: []string{"Operator"}, Security: security, Errors: []int{400, 401, 409, 422, 503}}, s.createAccount)
-	huma.Register(api, huma.Operation{OperationID: "operatorUpdateAccount", Method: http.MethodPost, Path: "/v1/admin/accounts/{account}", Summary: "Set live access for an account", Tags: []string{"Operator"}, Security: security, Errors: []int{400, 401, 404, 409, 422, 503}}, s.updateAccount)
+	huma.Register(api, huma.Operation{OperationID: "operatorUpdateAccount", Method: http.MethodPost, Path: "/v1/admin/accounts/{account}", Summary: "Set live access for an account", Description: "Enables or disables live access; enabling it issues an initial live secret key when needed.", Tags: []string{"Operator"}, Security: security, Errors: []int{400, 401, 404, 409, 422, 503}}, s.updateAccount)
 	huma.Register(api, huma.Operation{OperationID: "operatorRecoverKey", Method: http.MethodPost, Path: "/v1/admin/accounts/{account}/api_keys", Summary: "Issue a recovery key", Description: "Requires an RFC 9421 operator signature; optionally revokes existing keys in the selected mode.", Tags: []string{"Operator"}, Security: security, Errors: []int{400, 401, 404, 409, 422, 503}}, s.recoverAccountKey)
 }
 

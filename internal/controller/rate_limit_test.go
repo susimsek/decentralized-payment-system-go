@@ -270,8 +270,9 @@ func TestRateLimitOpenAPI(t *testing.T) {
 		} `json:"paths"`
 		Components struct {
 			Responses map[string]struct {
-				Headers map[string]json.RawMessage `json:"headers"`
-				Content map[string]struct {
+				Description string                     `json:"description"`
+				Headers     map[string]json.RawMessage `json:"headers"`
+				Content     map[string]struct {
 					Example struct {
 						Code   string `json:"code"`
 						Status int    `json:"status"`
@@ -289,6 +290,9 @@ func TestRateLimitOpenAPI(t *testing.T) {
 		}
 	}
 	r := doc.Components.Responses["RateLimit"]
+	if r.Description != "Too many requests." {
+		t.Errorf("rate limit description = %q", r.Description)
+	}
 	if _, ok := r.Headers["Retry-After"]; !ok {
 		t.Fatal("missing Retry-After")
 	}
