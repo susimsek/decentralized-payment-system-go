@@ -21,21 +21,46 @@ service:
   type: ClusterIP
   port: 8080
 containerPort: 8080
+publicOrigin: http://127.0.0.1:8080
+operator:
+  enabled: false
+  keyID: ""
+  publicKeySecretKey: admin-public-key
 existingSecret: payment-api-secrets
 secretKeys:
   databaseURL: database-url
   evmRPCURL: evm-rpc-url
   evmVerificationRPCURL: evm-verification-rpc-url
-  apiKey: api-key
+  evmLiveRPCURL: evm-live-rpc-url
+  evmLiveVerificationRPCURL: evm-live-verification-rpc-url
 chain:
   id: "31337"
+  forwarder:
+    factory: ""
+    implementation: ""
+    factoryCodeHash: ""
+    implementationCodeHash: ""
+  live:
+    enabled: false
+    id: "1"
+    forwarder:
+      factory: ""
+      implementation: ""
+      factoryCodeHash: ""
+      implementationCodeHash: ""
   confirmations: "2"
   rpcTimeout: 5s
   reconcileInterval: 5s
+paymentIntentTTL: 30m
 databasePool:
   maxOpenConnections: 32
   maxIdleConnections: 8
   connectionMaxLifetime: 30m
+rateLimit:
+  testPerSecond: 25
+  livePerSecond: 100
+  testGlobalPerSecond: 500
+  authFailuresPerMinute: 20
 telemetry:
   serviceName: decentralized-payment-api
   otlpEndpoint: http://otel-lgtm:4318

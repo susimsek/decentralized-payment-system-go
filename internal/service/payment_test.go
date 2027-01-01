@@ -259,7 +259,7 @@ func TestCreateIsIdempotentAndRejectsChangedInput(t *testing.T) {
 	}
 
 	input.AmountWei = "2000000000000000"
-	if _, err := application.Create(context.Background(), input); !errors.Is(err, ErrConflict) {
+	if _, err := application.Create(context.Background(), input); !errors.Is(err, ErrIdempotencyKeyReused) {
 		t.Fatalf("changed replay error = %v, want conflict", err)
 	}
 }
@@ -382,7 +382,7 @@ func TestSubmitDuplicateTransactionHashReturnsConflict(t *testing.T) {
 	if _, err := application.Submit(context.Background(), first.ID, txHash); err != nil {
 		t.Fatalf("attach transaction to first payment: %v", err)
 	}
-	if _, err := application.Submit(context.Background(), second.ID, txHash); !errors.Is(err, ErrConflict) {
+	if _, err := application.Submit(context.Background(), second.ID, txHash); !errors.Is(err, ErrTransactionAlreadyUsed) {
 		t.Fatalf("duplicate transaction hash error = %v, want conflict", err)
 	}
 }
@@ -574,7 +574,7 @@ func TestSubmitFailureAndIdempotentPaths(t *testing.T) {
 
 	_, application, id = newPendingPayment()
 	application.chain = &chainClient{verifyErr: chain.ErrTransactionNotFound}
-	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrTransactionNotFound) {
 		t.Fatalf("not-yet-visible transaction error = %v", err)
 	}
 
@@ -596,7 +596,7 @@ func TestSubmitStorageAndIdempotentPaths(t *testing.T) {
 	validHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	store, application, id := newPendingPayment()
 	store.attachErr = gorm.ErrDuplicatedKey
-	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrTransactionAlreadyUsed) {
 		t.Fatalf("duplicate attach error = %v", err)
 	}
 
@@ -621,7 +621,7 @@ func TestSubmitStorageAndIdempotentPaths(t *testing.T) {
 	store, application, id = newPendingPayment()
 	store.attachErr = errors.New("concurrent state change")
 	store.attachAfterErr = &entity.Payment{ID: id, Status: entity.PaymentConfirmed}
-	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrPaymentUnexpectedState) {
 		t.Fatalf("concurrent different state attach error = %v", err)
 	}
 
@@ -632,7 +632,7 @@ func TestSubmitStorageAndIdempotentPaths(t *testing.T) {
 		t.Fatalf("idempotent submitted transaction = %#v, %v", payment, err)
 	}
 	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentConfirmed, TransactionHash: &submittedHash}
-	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrConflict) {
+	if _, err := application.Submit(context.Background(), id, validHash); !errors.Is(err, ErrPaymentUnexpectedState) {
 		t.Fatalf("confirmed payment submit error = %v", err)
 	}
 }

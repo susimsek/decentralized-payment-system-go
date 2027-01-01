@@ -5,26 +5,68 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
+	"github.com/susimsek/decentralized-payment-system-go/internal/tenancy"
+	"github.com/susimsek/decentralized-payment-system-go/internal/treasury"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-type Payments struct{ db *gorm.DB }
+type Payments struct {
+	db       *gorm.DB
+	liveMode bool
+	chainID  uint64
+}
 
 const paymentIDCondition = "id = ?"
 
-func NewPayments(db *gorm.DB) *Payments { return &Payments{db: db} }
+var ErrPaymentExpired = errors.New("payment intent expired")
+
+func NewPayments(db *gorm.DB, chainID uint64, live bool) *Payments {
+	return &Payments{db: db, liveMode: live, chainID: chainID}
+}
 
 func (r *Payments) Create(ctx context.Context, payment *entity.Payment) (bool, error) {
+	principal, err := tenancy.FromContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	payment.AccountID, payment.Livemode = principal.Scope.AccountID, principal.Scope.LiveMode
 	created := false
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockIdempotency(ctx, tx); err != nil {
 			return err
+		}
+		if payment.DiscoveryAnchor != nil {
+			allowed, err := checkpointMatches(tx, payment.ChainID, *payment.DiscoveryAnchor, true)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return checkpoint.ErrConcurrent
+			}
+		}
+		if err := lockActiveAccount(tx, principal); err != nil {
+			return err
+		}
+		if err := activateDueTreasury(tx, principal.Scope, payment.ChainID); err != nil {
+			return err
+		}
+		var destination entity.Treasury
+		err := tx.Where("account_id = ? AND livemode = ? AND chain_id = ? AND status = ?", principal.Scope.AccountID, principal.Scope.LiveMode, payment.ChainID, "active").Take(&destination).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return treasury.ErrNotConfigured
+		}
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(destination.Address, payment.RecipientAddress) {
+			return treasury.ErrDestination
 		}
 		// The unique key serializes competing inserts; READ COMMITTED lets the next
 		// statement see the winning transaction after ON CONFLICT waits for it.
@@ -36,7 +78,7 @@ func (r *Payments) Create(ctx context.Context, payment *entity.Payment) (bool, e
 		}
 		if result.RowsAffected == 0 {
 			var existing entity.Payment
-			if err := tx.Where("idempotency_key = ?", payment.IdempotencyKey).First(&existing).Error; err != nil {
+			if err := tx.Where("idempotency_key = ? AND account_id = ? AND livemode = ?", payment.IdempotencyKey, principal.Scope.AccountID, principal.Scope.LiveMode).First(&existing).Error; err != nil {
 				return err
 			}
 			*payment = existing
@@ -60,19 +102,38 @@ func (r *Payments) Create(ctx context.Context, payment *entity.Payment) (bool, e
 
 func (r *Payments) Get(ctx context.Context, id uuid.UUID) (entity.Payment, error) {
 	var payment entity.Payment
-	err := r.db.WithContext(ctx).First(&payment, paymentIDCondition, id).Error
+	principal, err := tenancy.FromContext(ctx)
+	if err != nil {
+		return payment, err
+	}
+	err = r.db.WithContext(ctx).Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, paymentIDCondition, id).Error
 	return payment, err
 }
 
 func (r *Payments) ByIdempotencyKey(ctx context.Context, key string) (entity.Payment, error) {
 	var payment entity.Payment
-	err := r.db.WithContext(ctx).First(&payment, "idempotency_key = ?", key).Error
+	principal, err := tenancy.FromContext(ctx)
+	if err != nil {
+		return payment, err
+	}
+	err = r.db.WithContext(ctx).Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, "idempotency_key = ?", key).Error
 	return payment, err
 }
 
 func (r *Payments) AttachTransaction(ctx context.Context, id uuid.UUID, txHash string) error {
+	return r.attachWithNonce(ctx, id, txHash, nil)
+}
+
+func (r *Payments) AttachTransactionWithNonce(ctx context.Context, id uuid.UUID, txHash, nonce string) error {
+	return r.attachWithNonce(ctx, id, txHash, &nonce)
+}
+
+func (r *Payments) attachWithNonce(ctx context.Context, id uuid.UUID, txHash string, nonce *string) error {
+	if _, err := tenancy.FromContext(ctx); err != nil {
+		return err
+	}
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return attachTransaction(ctx, tx, id, txHash)
+		return attachTransaction(ctx, tx, id, txHash, nonce)
 	})
 	if err != nil {
 		if claim := idempotency.FromContext(ctx); claim != nil {
@@ -82,12 +143,16 @@ func (r *Payments) AttachTransaction(ctx context.Context, id uuid.UUID, txHash s
 	return err
 }
 
-func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash string) error {
+func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash string, nonce *string) error {
+	principal, err := tenancy.FromContext(ctx)
+	if err != nil {
+		return err
+	}
 	if err := lockIdempotency(ctx, tx); err != nil {
 		return err
 	}
 	var payment entity.Payment
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+	if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
 		return err
 	}
 	if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && *payment.TransactionHash == txHash {
@@ -96,10 +161,17 @@ func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash st
 	if payment.Status != entity.PaymentPending {
 		return fmt.Errorf("payment cannot accept a transaction while %s", payment.Status)
 	}
-	if err := tx.Model(&payment).Updates(map[string]any{
-		"status": entity.PaymentSubmitted, "transaction_hash": txHash, "receipt_block_hash": nil,
-	}).Error; err != nil {
+	if err := claimPaymentHash(tx, id, txHash); err != nil {
 		return err
+	}
+	result := tx.Model(&payment).Where("expires_at > clock_timestamp()").Updates(map[string]any{
+		"status": entity.PaymentSubmitted, "transaction_hash": txHash, "transaction_nonce": nonce, "receipt_block_hash": nil,
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrPaymentExpired
 	}
 	if err := tx.Create(&entity.PaymentEvent{
 		PaymentID: id, FromStatus: entity.PaymentPending, ToStatus: entity.PaymentSubmitted, Reason: "transaction_attached",
@@ -108,7 +180,7 @@ func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash st
 	}
 	if idempotency.FromContext(ctx) != nil {
 		var updated entity.Payment
-		if err := tx.First(&updated, paymentIDCondition, id).Error; err != nil {
+		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&updated, paymentIDCondition, id).Error; err != nil {
 			return err
 		}
 		payment = updated
@@ -119,7 +191,7 @@ func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash st
 func (r *Payments) ReconciliationBatch(ctx context.Context, limit int) ([]entity.Payment, error) {
 	var payments []entity.Payment
 	err := r.db.WithContext(ctx).
-		Where("status IN ?", []string{entity.PaymentSubmitted, entity.PaymentConfirmed, entity.PaymentFailed, entity.PaymentReorged}).
+		Where("livemode = ? AND chain_id = ? AND status IN ?", r.liveMode, r.chainID, []string{entity.PaymentSubmitted, entity.PaymentConfirmed, entity.PaymentFailed}).
 		Order("updated_at ASC").Limit(limit).Find(&payments).Error
 	return payments, err
 }
@@ -154,16 +226,21 @@ func checkpointAllowsUpdate(tx *gorm.DB, expected entity.Payment, status, blockH
 		}
 		return true, nil
 	}
+	return checkpointMatches(tx, expected.ChainID, *anchor, finalized)
+}
+
+func checkpointMatches(tx *gorm.DB, chainID uint64, anchor checkpoint.State, requireInitialized bool) (bool, error) {
 	var current entity.ChainCheckpoint
-	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).First(&current, "chain_id = ?", expected.ChainID).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).First(&current, "chain_id = ?", chainID).Error; err != nil {
 		return false, err
 	}
 	return !current.Frozen && current.Revision == anchor.Revision && current.ChainID == anchor.ChainID &&
 		current.Initialized == anchor.Initialized && current.BlockNumber == anchor.Height &&
-		(!current.Initialized || current.BlockHash == anchor.Hash.Hex()) && (!finalized || current.Initialized), nil
+		(!current.Initialized || current.BlockHash == anchor.Hash.Hex()) && (!requireInitialized || current.Initialized), nil
 }
 
 func writeChainState(tx *gorm.DB, payment entity.Payment, status, blockHash, reason string, finalized bool) error {
+	previousStatus := payment.Status
 	updates := map[string]any{"reconciliation_version": gorm.Expr("reconciliation_version + 1"), "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "finality_verified": finalized}
 	if payment.Status == status && value(payment.ReceiptBlockHash) == blockHash {
 		return tx.Model(&payment).Updates(updates).Error
@@ -173,12 +250,13 @@ func writeChainState(tx *gorm.DB, payment entity.Payment, status, blockHash, rea
 	if err := tx.Model(&payment).Updates(updates).Error; err != nil {
 		return err
 	}
-	return tx.Create(&entity.PaymentEvent{PaymentID: payment.ID, FromStatus: payment.Status, ToStatus: status, Reason: reason}).Error
+	return tx.Create(&entity.PaymentEvent{PaymentID: payment.ID, FromStatus: previousStatus, ToStatus: status, Reason: reason}).Error
 }
 
 func sameReconciliationSnapshot(current, expected entity.Payment) bool {
 	return current.ReconciliationVersion == expected.ReconciliationVersion && current.FinalityVerified == expected.FinalityVerified && current.Status == expected.Status &&
-		value(current.ReceiptBlockHash) == value(expected.ReceiptBlockHash) && value(current.TransactionHash) == value(expected.TransactionHash)
+		value(current.ReceiptBlockHash) == value(expected.ReceiptBlockHash) && value(current.TransactionHash) == value(expected.TransactionHash) &&
+		value(current.ReplacementHash) == value(expected.ReplacementHash) && value(current.TransactionNonce) == value(expected.TransactionNonce)
 }
 
 func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }

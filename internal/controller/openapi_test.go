@@ -14,7 +14,7 @@ import (
 )
 
 func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
-	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -45,9 +45,16 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 		path, method, success string
 		errors                []string
 	}{
-		{"/v1/payments", "post", "201", []string{"400", "401", "409", "422", "503"}},
-		{"/v1/payments/{id}", "get", "200", []string{"400", "401", "404", "422", "503"}},
-		{"/v1/payments/{id}/transaction", "post", "200", []string{"400", "401", "404", "409", "422", "503", "504"}},
+		{"/v1/payments", "post", "201", []string{"400", "401", "403", "409", "422", "503"}},
+		{"/v1/payments/{id}", "get", "200", []string{"400", "401", "403", "404", "422", "503"}},
+		{"/v1/payments/{id}/deposits", "get", "200", []string{"400", "401", "403", "404", "422", "503"}},
+		{"/v1/payments/{id}/transaction", "post", "200", []string{"400", "401", "403", "404", "409", "422", "503"}},
+		{"/v1/payments/{id}/transactions", "post", "202", []string{"400", "401", "403", "404", "422", "503"}},
+		{"/v1/api_keys", "get", "200", []string{"401", "403", "503"}},
+		{"/v1/api_keys", "post", "200", []string{"400", "401", "403", "409", "422", "503"}},
+		{"/v1/api_keys/{id}", "get", "200", []string{"401", "403", "404", "422", "503"}},
+		{"/v1/api_keys/{id}", "delete", "204", []string{"400", "401", "403", "404", "422", "503"}},
+		{"/v1/api_keys/{id}/roll", "post", "200", []string{"400", "401", "403", "404", "409", "422", "503"}},
 	} {
 		responses := doc.Paths[route.path][route.method].Responses
 		var defaultResponse struct {
@@ -69,7 +76,7 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 }
 
 func TestOpenAPIDocumentsBearerAPIKey(t *testing.T) {
-	server := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +101,8 @@ func TestOpenAPIDocumentsBearerAPIKey(t *testing.T) {
 		t.Fatalf("security scheme = %#v", scheme)
 	}
 	for _, route := range []struct{ path, method string }{
-		{"/v1/payments", "post"}, {"/v1/payments/{id}", "get"}, {"/v1/payments/{id}/transaction", "post"},
+		{"/v1/payments", "post"}, {"/v1/payments/{id}", "get"}, {"/v1/payments/{id}/deposits", "get"}, {"/v1/payments/{id}/transaction", "post"},
+		{"/v1/api_keys", "get"}, {"/v1/api_keys", "post"}, {"/v1/api_keys/{id}", "get"}, {"/v1/api_keys/{id}", "delete"}, {"/v1/api_keys/{id}/roll", "post"},
 	} {
 		security := doc.Paths[route.path][route.method].Security
 		if len(security) != 1 || security[0]["bearerAuth"] == nil {
@@ -103,8 +111,42 @@ func TestOpenAPIDocumentsBearerAPIKey(t *testing.T) {
 	}
 }
 
+func TestOpenAPIDocumentsHintWithoutIdempotency(t *testing.T) {
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	res, err := app.Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name string `json:"name"`
+			} `json:"parameters"`
+			Responses map[string]struct {
+				Headers map[string]json.RawMessage `json:"headers"`
+			} `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	op := doc.Paths["/v1/payments/{id}/transactions"]["post"]
+	if _, ok := op.Responses["202"]; !ok {
+		t.Fatal("missing 202 response")
+	}
+	for _, p := range op.Parameters {
+		if strings.EqualFold(p.Name, "Idempotency-Key") {
+			t.Fatal("hint must not declare idempotency")
+		}
+	}
+	if _, ok := op.Responses["202"].Headers["Idempotent-Replayed"]; ok {
+		t.Fatal("hint must not declare replay")
+	}
+}
+
 func TestOpenAPIDocumentsRequestIDOnResponses(t *testing.T) {
-	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
 	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +169,7 @@ func TestOpenAPIDocumentsRequestIDOnResponses(t *testing.T) {
 	}
 	for _, route := range []struct{ path, method string }{
 		{"/v1/payments", "post"}, {"/v1/payments/{id}", "get"}, {"/v1/payments/{id}/transaction", "post"},
+		{"/v1/api_keys", "get"}, {"/v1/api_keys", "post"}, {"/v1/api_keys/{id}", "get"}, {"/v1/api_keys/{id}", "delete"}, {"/v1/api_keys/{id}/roll", "post"},
 	} {
 		for code, item := range doc.Paths[route.path][route.method].Responses {
 			if item.Ref != "" {
@@ -140,7 +183,7 @@ func TestOpenAPIDocumentsRequestIDOnResponses(t *testing.T) {
 }
 
 func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
-	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +203,7 @@ func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, route := range []struct{ path, status string }{{"/v1/payments", "201"}, {"/v1/payments/{id}/transaction", "200"}} {
+	for _, route := range []struct{ path, status string }{{"/v1/payments", "201"}, {"/v1/payments/{id}/transaction", "200"}, {"/v1/api_keys", "200"}, {"/v1/api_keys/{id}/roll", "200"}} {
 		op := doc.Paths[route.path]["post"]
 		found := false
 		for _, param := range op.Parameters {
@@ -211,7 +254,7 @@ type openAPIDocument struct {
 }
 
 func TestOpenAPIDocumentsLanguageAndValidationExample(t *testing.T) {
-	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	app := server.Handler()
 	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	if err != nil {
@@ -347,5 +390,145 @@ func TestCustomizeOperationPreservesCustomResponses(t *testing.T) {
 	customizeOperation(api, op)
 	if op.Responses["400"] != custom {
 		t.Fatal("custom 400 response was replaced")
+	}
+}
+
+func TestOpenAPIDocumentsAPIKeyErrorCodes(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Components struct {
+			Responses map[string]struct {
+				Description string `json:"description"`
+				Content     map[string]struct {
+					Examples map[string]struct {
+						Value struct {
+							Code   string `json:"code"`
+							Status int    `json:"status"`
+						} `json:"value"`
+					} `json:"examples"`
+				} `json:"content"`
+			} `json:"responses"`
+		} `json:"components"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	description := doc.Components.Responses["Unauthorized"].Description
+	for _, code := range []string{"API_KEY_MISSING", "API_KEY_INVALID", "API_KEY_EXPIRED", "SIGNATURE_INVALID", "SIGNATURE_REPLAYED"} {
+		if !strings.Contains(description, code) {
+			t.Errorf("401 description missing %s: %q", code, description)
+		}
+		example := doc.Components.Responses["Unauthorized"].Content["application/problem+json"].Examples[code].Value
+		if example.Code != code || example.Status != http.StatusUnauthorized {
+			t.Errorf("401 example %s = %#v", code, example)
+		}
+	}
+}
+
+func TestOpenAPIDocumentsTreasuryErrors(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Description string `json:"description"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, code string }{
+		{"/v1/payments", "TREASURY_NOT_SET"}, {"/v1/payments", "TREASURY_DESTINATION_MISMATCH"},
+		{"/v1/treasuries/challenge", "TREASURY_CHALLENGE_INVALID"}, {"/v1/treasuries", "TREASURY_PROOF_INVALID"},
+		{"/v1/treasuries", "TREASURY_CHALLENGE_EXPIRED"}, {"/v1/treasuries", "TREASURY_CHALLENGE_USED"},
+		{"/v1/treasuries", "TREASURY_CHANGE_PENDING"}, {"/v1/treasuries", "TREASURY_UNCHANGED"},
+		{"/v1/treasuries/{id}/cancel", "TREASURY_UNEXPECTED_STATE"},
+	} {
+		if !strings.Contains(doc.Paths[tc.path]["post"].Description, tc.code) {
+			t.Errorf("%s missing %s", tc.path, tc.code)
+		}
+	}
+}
+
+func TestOpenAPIDocumentsOperatorRetryAndLastKeyErrors(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Description string `json:"description"`
+			Responses   map[string]struct {
+				Headers map[string]json.RawMessage `json:"headers"`
+			} `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/admin/accounts", "/v1/admin/accounts/{account}", "/v1/admin/accounts/{account}/api_keys"} {
+		responses := doc.Paths[path]["post"].Responses
+		if _, ok := responses["409"]; !ok {
+			t.Errorf("%s missing 409", path)
+		}
+		for _, status := range []string{"200", "409"} {
+			if len(responses[status].Headers["Idempotent-Replayed"]) == 0 {
+				t.Errorf("%s %s missing idempotent replay header", path, status)
+			}
+		}
+	}
+	if !strings.Contains(doc.Paths["/v1/api_keys/{id}"]["delete"].Description, "LAST_API_KEY") {
+		t.Error("key revocation does not document LAST_API_KEY")
+	}
+	if !strings.Contains(doc.Paths["/v1/api_keys/{id}/roll"]["post"].Description, "API_KEY_INACTIVE") {
+		t.Error("key rotation does not document API_KEY_INACTIVE")
+	}
+}
+
+func TestOpenAPIDocumentsPermissionDenied(t *testing.T) {
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
+	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]struct {
+				Description string `json:"description"`
+				Content     map[string]struct {
+					Examples map[string]struct {
+						Value struct {
+							Code   string `json:"code"`
+							Status int    `json:"status"`
+						} `json:"value"`
+					} `json:"examples"`
+				} `json:"content"`
+			} `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/payments", "/v1/api_keys", "/v1/treasuries/challenge"} {
+		result := doc.Paths[path]["post"].Responses["403"]
+		example := result.Content["application/problem+json"].Examples["permissionDenied"].Value
+		if !strings.Contains(result.Description, "PERMISSION_DENIED") || example.Code != "PERMISSION_DENIED" || example.Status != http.StatusForbidden {
+			t.Errorf("%s: description %q example %+v", path, result.Description, example)
+		}
+		liveExample := result.Content["application/problem+json"].Examples["testmodeChargesOnly"].Value
+		if !strings.Contains(result.Description, "TESTMODE_CHARGES_ONLY") || liveExample.Code != "TESTMODE_CHARGES_ONLY" || liveExample.Status != http.StatusForbidden {
+			t.Errorf("%s: description %q live example %+v", path, result.Description, liveExample)
+		}
 	}
 }

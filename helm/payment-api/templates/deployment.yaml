@@ -49,6 +49,17 @@ spec:
           env:
             - name: PORT
               value: {{ .Values.containerPort | quote }}
+            - name: PUBLIC_ORIGIN
+              value: {{ .Values.publicOrigin | quote }}
+            {{- if .Values.operator.enabled }}
+            - name: ADMIN_KEY_ID
+              value: {{ required "operator.keyID is required when operator.enabled" .Values.operator.keyID | quote }}
+            - name: ADMIN_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: {{ .Values.operator.publicKeySecretKey | quote }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -64,19 +75,54 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret | quote }}
                   key: {{ .Values.secretKeys.evmVerificationRPCURL | quote }}
-            - name: API_KEY
+            {{- if .Values.chain.live.enabled }}
+            - name: EVM_LIVE_RPC_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.existingSecret | quote }}
-                  key: {{ .Values.secretKeys.apiKey | quote }}
+                  key: {{ .Values.secretKeys.evmLiveRPCURL | quote }}
+            - name: EVM_LIVE_VERIFICATION_RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: {{ .Values.secretKeys.evmLiveVerificationRPCURL | quote }}
+            - name: EVM_LIVE_CHAIN_ID
+              value: {{ .Values.chain.live.id | quote }}
+            {{- end }}
             - name: EVM_CHAIN_ID
               value: {{ .Values.chain.id | quote }}
+            - name: EVM_FORWARDER_FACTORY
+              value: {{ .Values.chain.forwarder.factory | quote }}
+            - name: EVM_FORWARDER_IMPLEMENTATION
+              value: {{ .Values.chain.forwarder.implementation | quote }}
+            - name: EVM_FORWARDER_FACTORY_CODE_HASH
+              value: {{ .Values.chain.forwarder.factoryCodeHash | quote }}
+            - name: EVM_FORWARDER_IMPLEMENTATION_CODE_HASH
+              value: {{ .Values.chain.forwarder.implementationCodeHash | quote }}
+            - name: EVM_LIVE_FORWARDER_FACTORY
+              value: {{ .Values.chain.live.forwarder.factory | quote }}
+            - name: EVM_LIVE_FORWARDER_IMPLEMENTATION
+              value: {{ .Values.chain.live.forwarder.implementation | quote }}
+            - name: EVM_LIVE_FORWARDER_FACTORY_CODE_HASH
+              value: {{ .Values.chain.live.forwarder.factoryCodeHash | quote }}
+            - name: EVM_LIVE_FORWARDER_IMPLEMENTATION_CODE_HASH
+              value: {{ .Values.chain.live.forwarder.implementationCodeHash | quote }}
             - name: EVM_CONFIRMATIONS
               value: {{ .Values.chain.confirmations | quote }}
             - name: EVM_RPC_TIMEOUT
               value: {{ .Values.chain.rpcTimeout | quote }}
             - name: RECONCILE_INTERVAL
               value: {{ .Values.chain.reconcileInterval | quote }}
+            - name: PAYMENT_INTENT_TTL
+              value: {{ .Values.paymentIntentTTL | quote }}
+            - name: RATE_LIMIT_TEST_PER_SECOND
+              value: {{ .Values.rateLimit.testPerSecond | quote }}
+            - name: RATE_LIMIT_LIVE_PER_SECOND
+              value: {{ .Values.rateLimit.livePerSecond | quote }}
+            - name: RATE_LIMIT_TEST_GLOBAL_PER_SECOND
+              value: {{ .Values.rateLimit.testGlobalPerSecond | quote }}
+            - name: RATE_LIMIT_AUTH_FAILURES_PER_MINUTE
+              value: {{ .Values.rateLimit.authFailuresPerMinute | quote }}
             - name: DB_POOL_MAX_CONNS
               value: {{ .Values.databasePool.maxOpenConnections | quote }}
             - name: DB_POOL_MAX_IDLE_CONNS

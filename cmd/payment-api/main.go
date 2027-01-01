@@ -13,8 +13,11 @@ import (
 	"time"
 
 	"github.com/XSAM/otelsql"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofiber/fiber/v3"
+	"github.com/susimsek/decentralized-payment-system-go/internal/admin"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
+	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/config"
 	"github.com/susimsek/decentralized-payment-system-go/internal/controller"
 	"github.com/susimsek/decentralized-payment-system-go/internal/diagnostic"
@@ -42,8 +45,32 @@ func run() error {
 
 type applicationChain interface {
 	service.Chain
+	service.TreasuryChain
 	Ready(context.Context) error
 	Close()
+}
+
+type forwarderVerifier interface {
+	DepositAddress(context.Context, chain.ForwarderConfig, common.Address, [32]byte) (common.Address, *checkpoint.State, error)
+}
+
+func forwarderConfig(settings *config.Forwarder) *chain.ForwarderConfig {
+	if settings == nil {
+		return nil
+	}
+	return &chain.ForwarderConfig{Factory: settings.Factory, Implementation: settings.Implementation, FactoryCodeHash: settings.FactoryCodeHash, ImplementationCodeHash: settings.ImplementationCodeHash}
+}
+
+func verifyForwarder(ctx context.Context, client applicationChain, settings *chain.ForwarderConfig) error {
+	if settings == nil {
+		return nil
+	}
+	verifier, ok := client.(forwarderVerifier)
+	if !ok {
+		return errors.New("configured chain does not support forwarder verification")
+	}
+	_, _, err := verifier.DepositAddress(ctx, *settings, common.HexToAddress("0x1"), [32]byte{})
+	return err
 }
 
 type startupDependencies struct {
@@ -135,12 +162,36 @@ func runWith(deps startupDependencies) error {
 		return diagnostic.Wrap("postgresql", "connect to PostgreSQL", err)
 	}
 	chainClient, err := deps.dialChain(startupCtx, settings, db)
-	cancelStartup()
 	if err != nil {
+		cancelStartup()
 		return diagnostic.Wrap("evm_rpc", "connect to EVM RPC", err)
 	}
-	telemetry.RecordApplicationReadyTime(time.Since(started))
 	defer chainClient.Close()
+	var liveClient applicationChain
+	if settings.EVMLiveChainID != 0 {
+		liveSettings := settings
+		liveSettings.EVMRPCURL = settings.EVMLiveRPCURL
+		liveSettings.EVMVerificationRPCURL = settings.EVMLiveVerificationRPCURL
+		liveSettings.EVMChainID = settings.EVMLiveChainID
+		liveClient, err = deps.dialChain(startupCtx, liveSettings, db)
+		if err != nil {
+			cancelStartup()
+			return diagnostic.Wrap("evm_rpc", "connect to live EVM RPC", err)
+		}
+		defer liveClient.Close()
+	}
+	testForwarder := forwarderConfig(settings.EVMForwarder)
+	liveForwarder := forwarderConfig(settings.EVMLiveForwarder)
+	if err := verifyForwarder(startupCtx, chainClient, testForwarder); err != nil {
+		cancelStartup()
+		return diagnostic.Wrap("evm_rpc", "verify test forwarder", err)
+	}
+	if err := verifyForwarder(startupCtx, liveClient, liveForwarder); err != nil {
+		cancelStartup()
+		return diagnostic.Wrap("evm_rpc", "verify live forwarder", err)
+	}
+	cancelStartup()
+	telemetry.RecordApplicationReadyTime(time.Since(started))
 	checkpointDone := make(chan struct{})
 	go func() {
 		defer close(checkpointDone)
@@ -151,7 +202,53 @@ func runWith(deps startupDependencies) error {
 		<-checkpointDone
 	}()
 
-	payments := service.NewPayments(repository.NewPayments(db), chainClient, settings.EVMChainID, settings.Confirmations)
+	payments := service.NewPayments(repository.NewPayments(db, settings.EVMChainID, false), chainClient, settings.EVMChainID, settings.Confirmations)
+	payments.SetIntentTTL(settings.PaymentIntentTTL)
+	if testForwarder != nil {
+		payments.SetDiscovery(*testForwarder)
+	}
+	treasuryStore := repository.NewTreasuries(db)
+	testTreasuries, err := service.NewTreasuries(treasuryStore, chainClient, settings.EVMChainID, settings.PublicOrigin)
+	if err != nil {
+		return diagnostic.Wrap("configuration", "configure treasury", err)
+	}
+	treasuryDone := make(chan struct{})
+	go func() {
+		defer close(treasuryDone)
+		worker.NewTreasuryWorker(treasuryStore, settings.EVMChainID, false, time.Minute, logger).Run(ctx)
+	}()
+	defer func() { stop(); <-treasuryDone }()
+	var livePayments *service.Payments
+	var liveTreasuries *service.Treasuries
+	if liveClient != nil {
+		livePayments = service.NewPayments(repository.NewPayments(db, settings.EVMLiveChainID, true), liveClient, settings.EVMLiveChainID, settings.Confirmations)
+		livePayments.SetIntentTTL(settings.PaymentIntentTTL)
+		if liveForwarder != nil {
+			livePayments.SetDiscovery(*liveForwarder)
+		}
+		liveTreasuries, err = service.NewTreasuries(treasuryStore, liveClient, settings.EVMLiveChainID, settings.PublicOrigin)
+		if err != nil {
+			return diagnostic.Wrap("configuration", "configure live treasury", err)
+		}
+		liveTreasuryDone := make(chan struct{})
+		go func() {
+			defer close(liveTreasuryDone)
+			worker.NewTreasuryWorker(treasuryStore, settings.EVMLiveChainID, true, time.Minute, logger).Run(ctx)
+		}()
+		defer func() { stop(); <-liveTreasuryDone }()
+		liveCheckpointDone := make(chan struct{})
+		go func() {
+			defer close(liveCheckpointDone)
+			worker.NewCheckpointMonitor(liveClient, 10*time.Minute, logger).Run(ctx)
+		}()
+		defer func() { stop(); <-liveCheckpointDone }()
+		liveWorkerDone := make(chan struct{})
+		go func() {
+			defer close(liveWorkerDone)
+			worker.NewReconciler(livePayments, settings.ReconcileInterval, logger).Run(ctx)
+		}()
+		defer func() { stop(); <-liveWorkerDone }()
+	}
 	idempotencyService := service.NewIdempotency(repository.NewIdempotency(db))
 	prunerDone := make(chan struct{})
 	go func() {
@@ -180,9 +277,38 @@ func runWith(deps startupDependencies) error {
 		if err := chainClient.Ready(ctx); err != nil {
 			return fmt.Errorf("EVM RPC is not ready: %w", err)
 		}
+		if err := verifyForwarder(ctx, chainClient, testForwarder); err != nil {
+			return fmt.Errorf("test forwarder is not ready: %w", err)
+		}
+		if liveClient != nil {
+			if err := liveClient.Ready(ctx); err != nil {
+				return fmt.Errorf("live EVM RPC is not ready: %w", err)
+			}
+			if err := verifyForwarder(ctx, liveClient, liveForwarder); err != nil {
+				return fmt.Errorf("live forwarder is not ready: %w", err)
+			}
+		}
 		return nil
 	}
-	app := controller.NewServer(payments, settings.APIKey, ready, idempotencyService).Handler()
+	credentials := repository.NewCredentials(db, settings.DBMaxOpenConns)
+	credentials.EnableCrossReplicaMissValidation()
+	defer credentials.Close()
+	server := controller.NewServer(payments, credentials, ready, idempotencyService)
+	server.SetRateLimits(controller.RateLimits{TestPerSecond: settings.RateTestPerSecond, LivePerSecond: settings.RateLivePerSecond, TestGlobalPerSecond: settings.RateTestGlobalPerSecond, AuthFailuresPerMinute: settings.RateAuthFailuresPerMinute})
+	sharedLimiter := repository.NewSharedRateLimiter(sqlDB)
+	server.SetSharedAccountLimiter(sharedLimiter)
+	server.SetSharedAuthLimiter(sharedLimiter)
+	server.SetKeyManager(service.NewKeys(credentials))
+	server.SetLivePayments(livePayments)
+	server.SetTreasuries(testTreasuries, liveTreasuries)
+	if settings.AdminKeyID != "" {
+		verifier, err := admin.NewVerifier(settings.PublicOrigin, settings.AdminKeyID, settings.AdminPublicKey, repository.NewAdminReplays(db))
+		if err != nil {
+			return diagnostic.Wrap("configuration", "configure operator authentication", err)
+		}
+		server.SetOperator(verifier, service.NewOperator(credentials))
+	}
+	app := server.Handler()
 	listenErr := make(chan error, 1)
 	go func() {
 		if err := deps.listen(app, ":"+settings.Port); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
@@ -105,12 +107,12 @@ func (controllerChain) Reconcile(context.Context, string, uint64) (string, strin
 
 func TestCreateMapsPaymentAndValidationError(t *testing.T) {
 	store := newControllerStore()
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	input := &PaymentInput{IdempotencyKey: "controller-payment-01"}
 	input.Body.PayerAddress = "0x1111111111111111111111111111111111111111"
 	input.Body.RecipientAddress = "0x2222222222222222222222222222222222222222"
 	input.Body.AmountWei = "100"
-	output, err := server.create(context.Background(), input)
+	output, err := server.create(controllerTestContext(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +120,7 @@ func TestCreateMapsPaymentAndValidationError(t *testing.T) {
 		t.Fatalf("create output = %#v", output)
 	}
 	input.Body.AmountWei = "0"
-	if _, err := server.create(context.Background(), input); err == nil {
+	if _, err := server.create(controllerTestContext(), input); err == nil {
 		t.Fatal("create accepted an invalid amount")
 	}
 }
@@ -126,32 +128,32 @@ func TestCreateMapsPaymentAndValidationError(t *testing.T) {
 func TestGetAndSubmitPaymentControllerMethods(t *testing.T) {
 	store := newControllerStore()
 	chainClient := &controllerChain{}
-	server := NewServer(service.NewPayments(store, chainClient, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(store, chainClient, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	input := &PaymentInput{IdempotencyKey: "controller-payment-02"}
 	input.Body.PayerAddress = "0x1111111111111111111111111111111111111111"
 	input.Body.RecipientAddress = "0x2222222222222222222222222222222222222222"
 	input.Body.AmountWei = "100"
-	created, err := server.create(context.Background(), input)
+	created, err := server.create(controllerTestContext(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := server.get(context.Background(), &PaymentIDInput{ID: created.Body.ID.String()})
+	got, err := server.get(controllerTestContext(), &PaymentIDInput{ID: created.Body.ID.String()})
 	if err != nil || got.Body.ID != created.Body.ID {
 		t.Fatalf("get output = %#v, %v", got, err)
 	}
 	txHash := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	submitted, err := server.submit(context.Background(), &SubmitInput{ID: created.Body.ID.String()})
+	submitted, err := server.submit(controllerTestContext(), &SubmitInput{ID: created.Body.ID.String()})
 	if err == nil {
 		t.Fatal("submit accepted missing transaction hash")
 	}
 	_ = submitted
 	input.IdempotencyKey = "controller-payment-03"
 	input.Body.AmountWei = "101"
-	created, err = server.create(context.Background(), input)
+	created, err = server.create(controllerTestContext(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitted, err = server.submit(context.Background(), &SubmitInput{ID: created.Body.ID.String(), Body: struct {
+	submitted, err = server.submit(controllerTestContext(), &SubmitInput{ID: created.Body.ID.String(), Body: struct {
 		TransactionHash string `json:"transactionHash" minLength:"66" maxLength:"66" pattern:"^0x[0-9a-fA-F]{64}$" example:"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
 	}{TransactionHash: txHash}})
 	if err != nil || submitted.Body.Status != entity.PaymentSubmitted {
@@ -159,11 +161,11 @@ func TestGetAndSubmitPaymentControllerMethods(t *testing.T) {
 	}
 	for _, invalidID := range []func() error{
 		func() error {
-			_, err := server.get(context.Background(), &PaymentIDInput{ID: "not-a-uuid"})
+			_, err := server.get(controllerTestContext(), &PaymentIDInput{ID: "not-a-uuid"})
 			return err
 		},
 		func() error {
-			_, err := server.submit(context.Background(), &SubmitInput{ID: "not-a-uuid"})
+			_, err := server.submit(controllerTestContext(), &SubmitInput{ID: "not-a-uuid"})
 			return err
 		},
 	} {
@@ -172,16 +174,16 @@ func TestGetAndSubmitPaymentControllerMethods(t *testing.T) {
 			t.Fatalf("invalid UUID problem = %#v", problem)
 		}
 	}
-	if _, err := server.get(context.Background(), &PaymentIDInput{ID: uuid.NewString()}); err == nil {
+	if _, err := server.get(controllerTestContext(), &PaymentIDInput{ID: uuid.NewString()}); err == nil {
 		t.Fatal("get succeeded for missing payment")
 	}
 	chainClient.err = chain.ErrInvalidTransfer
 	input.IdempotencyKey = "controller-payment-04"
-	created, err = server.create(context.Background(), input)
+	created, err = server.create(controllerTestContext(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.submit(context.Background(), &SubmitInput{ID: created.Body.ID.String(), Body: struct {
+	if _, err := server.submit(controllerTestContext(), &SubmitInput{ID: created.Body.ID.String(), Body: struct {
 		TransactionHash string `json:"transactionHash" minLength:"66" maxLength:"66" pattern:"^0x[0-9a-fA-F]{64}$" example:"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
 	}{TransactionHash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}); err == nil {
 		t.Fatal("submit accepted a chain mismatch")
@@ -194,7 +196,7 @@ func TestMapErrorAndOutput(t *testing.T) {
 		want int
 	}{
 		{service.ErrNotFound, http.StatusNotFound},
-		{service.ErrConflict, http.StatusConflict},
+		{service.ErrConflict, http.StatusBadRequest},
 		{service.ErrInvalid, http.StatusUnprocessableEntity},
 		{errors.New("unexpected error"), http.StatusInternalServerError},
 	} {
@@ -232,10 +234,21 @@ func TestDependencyFailureStatuses(t *testing.T) {
 		err              error
 		want             int
 	}{
-		{"rpc timeout", "evm_rpc", context.DeadlineExceeded, http.StatusGatewayTimeout},
-		{"rpc network timeout", "evm_rpc", &net.DNSError{IsTimeout: true}, http.StatusGatewayTimeout},
+		{"rpc timeout", "evm_rpc", context.DeadlineExceeded, http.StatusServiceUnavailable},
+		{"rpc network timeout", "evm_rpc", &net.DNSError{IsTimeout: true}, http.StatusServiceUnavailable},
+		{"rpc connection refused", "evm_rpc", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, http.StatusServiceUnavailable},
+		{"rpc connection reset", "evm_rpc", syscall.ECONNRESET, http.StatusServiceUnavailable},
+		{"rpc closed stream", "evm_rpc", io.ErrUnexpectedEOF, http.StatusServiceUnavailable},
+		{"rpc temporary DNS", "evm_rpc", &net.DNSError{IsTemporary: true}, http.StatusServiceUnavailable},
+		{"rpc provider throttled", "evm_rpc", rpc.HTTPError{StatusCode: 429}, http.StatusServiceUnavailable},
+		{"rpc bad gateway", "evm_rpc", rpc.HTTPError{StatusCode: 502}, http.StatusServiceUnavailable},
+		{"rpc provider unavailable", "evm_rpc", rpc.HTTPError{StatusCode: 503}, http.StatusServiceUnavailable},
+		{"rpc gateway timeout", "evm_rpc", rpc.HTTPError{StatusCode: 504}, http.StatusServiceUnavailable},
+		{"rpc invalid provider credentials", "evm_rpc", rpc.HTTPError{StatusCode: 401}, http.StatusInternalServerError},
+		{"rpc permanent DNS", "evm_rpc", &net.DNSError{IsNotFound: true}, http.StatusInternalServerError},
+		{"rpc permission denied", "evm_rpc", &net.OpError{Op: "dial", Err: syscall.EACCES}, http.StatusInternalServerError},
 		{"rpc providers disagree", "evm_rpc", chain.ErrProviderDisagreement, http.StatusServiceUnavailable},
-		{"checkpoint frozen", "evm_rpc", checkpoint.ErrFrozen, http.StatusServiceUnavailable},
+		{"checkpoint frozen", "evm_rpc", checkpoint.ErrFrozen, http.StatusBadRequest},
 		{"rpc other failure", "evm_rpc", errors.New("provider failure"), http.StatusInternalServerError},
 		{"postgres timeout", "postgresql", context.DeadlineExceeded, http.StatusServiceUnavailable},
 		{"postgres closed connection", "postgresql", driver.ErrBadConn, http.StatusServiceUnavailable},
@@ -251,7 +264,14 @@ func TestDependencyFailureStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := diagnostic.Wrap(tc.dependency, "operation", tc.err)
 			problem, ok := errors.AsType[*Problem](mapError(context.Background(), err))
-			if !ok || problem.Status != tc.want || problem.Code != problemCode(tc.want) {
+			wantCode := problemCode(tc.want)
+			if tc.dependency == "evm_rpc" && tc.want == http.StatusServiceUnavailable {
+				wantCode = "CHAIN_UNAVAILABLE"
+			}
+			if errors.Is(tc.err, checkpoint.ErrFrozen) {
+				wantCode = "CHAIN_FROZEN"
+			}
+			if !ok || problem.Status != tc.want || problem.Code != wantCode {
 				t.Fatalf("problem = %#v, want status %d", problem, tc.want)
 			}
 		})
@@ -266,7 +286,7 @@ func TestDependencyFailureStatuses(t *testing.T) {
 func TestHandlerPaymentRoutesAndHealthProbes(t *testing.T) {
 	store := newControllerStore()
 	readyErr := errors.New("dependency unavailable")
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error {
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error {
 		return readyErr
 	})
 	app := server.Handler()
@@ -353,10 +373,11 @@ func TestDependencyFailureHTTPResponses(t *testing.T) {
 		status                                int
 	}{
 		{"postgres", http.MethodGet, "/v1/payments/" + id.String(), "", "SERVICE_UNAVAILABLE", "Servis Kullanılamıyor", &failingGetStore{controllerStore: base, err: driver.ErrBadConn}, &controllerChain{}, http.StatusServiceUnavailable},
-		{"rpc", http.MethodPost, "/v1/payments/" + id.String() + "/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`, "GATEWAY_TIMEOUT", "Ağ Geçidi Zaman Aşımı", base, &controllerChain{err: context.DeadlineExceeded}, http.StatusGatewayTimeout},
+		{"rpc", http.MethodPost, "/v1/payments/" + id.String() + "/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`, "CHAIN_UNAVAILABLE", "Ağ Kullanılamıyor", base, &controllerChain{err: context.DeadlineExceeded}, http.StatusServiceUnavailable},
+		{"frozen", http.MethodPost, "/v1/payments/" + id.String() + "/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`, "CHAIN_FROZEN", "Ödeme Ağı Donduruldu", base, &controllerChain{err: checkpoint.ErrFrozen}, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := NewServer(service.NewPayments(tc.store, tc.chain, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+			server := newTestServer(service.NewPayments(tc.store, tc.chain, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 			request.Header.Set("Content-Type", "application/json")
@@ -373,6 +394,12 @@ func TestDependencyFailureHTTPResponses(t *testing.T) {
 			if response.StatusCode != tc.status || problem.Status != tc.status || problem.Code != tc.code || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" {
 				t.Fatalf("response = %d, problem = %#v", response.StatusCode, problem)
 			}
+			if tc.status == http.StatusServiceUnavailable && response.Header.Get("Retry-After") != "1" {
+				t.Fatalf("missing retry delay: %v", response.Header)
+			}
+			if tc.code == "CHAIN_FROZEN" && response.Header.Get("Retry-After") != "" {
+				t.Fatalf("frozen chain must not advertise automatic retry: %v", response.Header)
+			}
 		})
 	}
 }
@@ -384,7 +411,7 @@ func TestRequestFailureLogsSafeDependencyContext(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	secret := strings.Repeat("q", 42)
 	store := &failingGetStore{controllerStore: newControllerStore(), err: errors.New("postgres://user:" + secret + "@host/database")}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
 	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	response, err := server.Handler().Test(request)
@@ -418,7 +445,7 @@ func TestRequestIDIsServerGeneratedAndAttachedToTrace(t *testing.T) {
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	otel.SetTracerProvider(provider)
 	t.Cleanup(func() { otel.SetTracerProvider(previous); _ = provider.Shutdown(context.Background()) })
-	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
 	ids := make(map[string]bool)
 	for _, path := range []string{"/livez", "/v1/payments/00000000-0000-0000-0000-000000000001", "/missing"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)

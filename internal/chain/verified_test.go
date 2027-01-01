@@ -37,6 +37,8 @@ func newVerified(a, b *fakeVerifiedProvider) *Verified {
 }
 
 type fakeVerifiedProvider struct {
+	originValue                                                   verifiedOrigin
+	originErr                                                     error
 	status, block, reason                                         string
 	reconcileErr, verifyErr, readyErr, finalityErr, checkpointErr error
 	blockNumber, finalNumber                                      uint64
@@ -44,6 +46,19 @@ type fakeVerifiedProvider struct {
 	blocks                                                        map[uint64]common.Hash
 	finalEvidence                                                 *receiptEvidence
 	verified, closed                                              bool
+	code, callResult                                              []byte
+	codeErr, callErr                                              error
+}
+
+func (p *fakeVerifiedProvider) codeAt(context.Context, common.Address, *common.Hash) ([]byte, error) {
+	return p.code, p.codeErr
+}
+func (p *fakeVerifiedProvider) callAt(context.Context, common.Address, []byte, common.Hash) ([]byte, error) {
+	return p.callResult, p.callErr
+}
+
+func (p *fakeVerifiedProvider) origin(context.Context, string) (verifiedOrigin, error) {
+	return p.originValue, p.originErr
 }
 
 func (p *fakeVerifiedProvider) Ready(context.Context) error { return p.readyErr }

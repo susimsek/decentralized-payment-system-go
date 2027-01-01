@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/config"
@@ -30,6 +31,13 @@ type startupChain struct {
 
 func (*startupChain) VerifyTransfer(context.Context, string, string, string, string) error {
 	return nil
+}
+
+func (*startupChain) TreasuryIsContract(context.Context, common.Address) (bool, error) {
+	return false, nil
+}
+func (*startupChain) VerifyTreasury(context.Context, common.Address, string, []byte) (checkpoint.State, error) {
+	return checkpoint.State{}, nil
 }
 
 func (*startupChain) Reconcile(context.Context, string, uint64) (string, string, string, *checkpoint.State, error) {
@@ -187,10 +195,10 @@ func TestOpenDatabaseCreatesLazyPoolWithoutConnecting(t *testing.T) {
 
 func startupSettings() config.Settings {
 	return config.Settings{
-		Port: "8080", DatabaseURL: "postgres://127.0.0.1:1/payment?sslmode=disable",
+		Port: "8080", DatabaseURL: "postgres://127.0.0.1:1/payment?sslmode=disable", PublicOrigin: "https://api.example",
 		EVMRPCURL: "http://127.0.0.1:8545", EVMChainID: 31337, Confirmations: 2,
 		ReconcileInterval: time.Hour, RPCTimeout: time.Second, DBMaxOpenConns: 12,
-		DBMaxIdleConns: 3, DBConnMaxLifetime: time.Minute, APIKey: strings.Repeat("k", 32),
+		DBMaxIdleConns: 3, DBConnMaxLifetime: time.Minute,
 	}
 }
 
@@ -239,4 +247,50 @@ func mockedDatabase(t *testing.T) (*gorm.DB, *sql.DB, sqlmock.Sqlmock) {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return db, sqlDB, mock
+}
+
+func TestRunStartsAndClosesIndependentModeChains(t *testing.T) {
+	settings := startupSettings()
+	settings.EVMLiveChainID, settings.EVMLiveRPCURL, settings.EVMLiveVerificationRPCURL = 1, "live-primary", "live-secondary"
+	deps, restore := testDependencies(t, settings)
+	defer restore()
+	clients := []*startupChain{{}, {}}
+	var ids []uint64
+	deps.dialChain = func(_ context.Context, cfg config.Settings, _ *gorm.DB) (applicationChain, error) {
+		ids = append(ids, cfg.EVMChainID)
+		return clients[len(ids)-1], nil
+	}
+	var cancel context.CancelFunc
+	deps.signalContext = func(parent context.Context) (context.Context, func()) {
+		ctx, stop := context.WithCancel(parent)
+		cancel = stop
+		return ctx, stop
+	}
+	deps.listen = func(*fiber.App, string) error { cancel(); return http.ErrServerClosed }
+	deps.shutdown = func(*fiber.App, context.Context) error { return nil }
+	if err := runWith(deps); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != settings.EVMChainID || ids[1] != settings.EVMLiveChainID || !clients[0].closed || !clients[1].closed {
+		t.Fatalf("chains = %v", ids)
+	}
+}
+
+func TestLiveChainStartupFailureClosesTestChain(t *testing.T) {
+	settings := startupSettings()
+	settings.EVMLiveChainID = 1
+	deps, restore := testDependencies(t, settings)
+	defer restore()
+	client := &startupChain{}
+	calls := 0
+	deps.dialChain = func(context.Context, config.Settings, *gorm.DB) (applicationChain, error) {
+		calls++
+		if calls == 1 {
+			return client, nil
+		}
+		return nil, errors.New("live unavailable")
+	}
+	if err := runWith(deps); err == nil || !strings.Contains(err.Error(), "live unavailable") || !client.closed {
+		t.Fatalf("error=%v closed=%v", err, client.closed)
+	}
 }

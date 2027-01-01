@@ -17,10 +17,13 @@ type verifiedProvider interface {
 	Ready(context.Context) error
 	Close()
 	VerifyTransfer(context.Context, string, string, string, string) error
+	origin(context.Context, string) (verifiedOrigin, error)
 	observe(context.Context, string, uint64) (receiptObservation, error)
 	finality(context.Context, string) (receiptEvidence, uint64, error)
 	finalizedHead(context.Context) (uint64, error)
 	blockHash(context.Context, uint64) (common.Hash, error)
+	codeAt(context.Context, common.Address, *common.Hash) ([]byte, error)
+	callAt(context.Context, common.Address, []byte, common.Hash) ([]byte, error)
 }
 
 var ErrProviderDisagreement = errors.New("EVM providers disagree")

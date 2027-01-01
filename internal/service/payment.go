@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,17 +17,24 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"github.com/susimsek/decentralized-payment-system-go/internal/repository"
 	"github.com/susimsek/decentralized-payment-system-go/internal/telemetry"
+	"github.com/susimsek/decentralized-payment-system-go/internal/treasury"
 )
 
 var (
-	ErrNotFound = errors.New("payment not found")
-	ErrInvalid  = errors.New("invalid payment request")
-	ErrConflict = errors.New("payment state conflict")
+	ErrNotFound               = errors.New("payment not found")
+	ErrInvalid                = errors.New("invalid payment request")
+	ErrConflict               = errors.New("payment state conflict")
+	ErrIdempotencyKeyReused   = fmt.Errorf("idempotency key reused: %w", ErrConflict)
+	ErrPaymentUnexpectedState = fmt.Errorf("payment state does not permit this operation: %w", ErrConflict)
+	ErrPaymentExpired         = fmt.Errorf("payment intent has expired: %w", ErrConflict)
+	ErrTransactionNotFound    = fmt.Errorf("transaction not found on chain: %w", ErrConflict)
+	ErrTransactionAlreadyUsed = fmt.Errorf("transaction already attached: %w", ErrConflict)
 )
 
 type FieldError struct {
 	Field   string
 	Message string
+	Code    string
 }
 
 func (e *FieldError) Error() string { return e.Message }
@@ -54,11 +61,22 @@ type Payments struct {
 	chain         Chain
 	chainID       uint64
 	confirmations uint64
+	intentTTL     time.Duration
+	discovery     *chain.ForwarderConfig
 }
 
 func NewPayments(store PaymentStore, chainClient Chain, chainID, confirmations uint64) *Payments {
-	return &Payments{store: store, chain: chainClient, chainID: chainID, confirmations: confirmations}
+	return &Payments{store: store, chain: chainClient, chainID: chainID, confirmations: confirmations, intentTTL: 30 * time.Minute}
 }
+
+func (s *Payments) SetIntentTTL(ttl time.Duration) {
+	if ttl > 0 {
+		s.intentTTL = ttl
+	}
+}
+
+// SetDiscovery enables isolated-address native transfer discovery.
+func (s *Payments) SetDiscovery(config chain.ForwarderConfig) { s.discovery = &config }
 
 type CreatePayment struct {
 	IdempotencyKey string
@@ -85,7 +103,10 @@ func (s *Payments) Create(ctx context.Context, input CreatePayment) (entity.Paym
 	payment := entity.Payment{
 		ID: uuid.New(), IdempotencyKey: input.IdempotencyKey, ChainID: s.chainID,
 		PayerAddress: input.Payer, RecipientAddress: input.Recipient,
-		AmountWei: input.AmountWei, Status: entity.PaymentPending,
+		AmountWei: input.AmountWei, Status: entity.PaymentPending, ExpiresAt: time.Now().UTC().Add(s.intentTTL),
+	}
+	if err := s.prepareDiscovery(ctx, &payment); err != nil {
+		return entity.Payment{}, err
 	}
 	created, err := s.store.Create(ctx, &payment)
 	if err != nil {
@@ -109,9 +130,8 @@ func validateCreatePayment(input CreatePayment) error {
 	if !common.IsHexAddress(input.Recipient) {
 		return &FieldError{Field: "recipientAddress", Message: "must be a valid EVM address"}
 	}
-	amount, ok := new(big.Int).SetString(input.AmountWei, 10)
-	if !ok || amount.Sign() <= 0 || len(input.AmountWei) > 78 || amount.String() != input.AmountWei {
-		return &FieldError{Field: "amountWei", Message: "must be a positive canonical base-10 integer of at most 78 digits"}
+	if code := AmountWeiValidationCode(input.AmountWei); code != "" {
+		return &FieldError{Field: "amountWei", Message: "must be a canonical integer between 1 and the uint256 maximum", Code: code}
 	}
 	return nil
 }
@@ -126,6 +146,9 @@ func (s *Payments) resolveCreateFailure(ctx context.Context, input CreatePayment
 	if errors.Is(err, idempotency.ErrOwnershipLost) {
 		return entity.Payment{}, err
 	}
+	if errors.Is(err, treasury.ErrNotConfigured) || errors.Is(err, treasury.ErrDestination) {
+		return entity.Payment{}, err
+	}
 	// A failed commit can leave its outcome unknown; check for a committed payment.
 	existing, lookupErr := s.store.ByIdempotencyKey(ctx, input.IdempotencyKey)
 	if lookupErr == nil {
@@ -137,7 +160,7 @@ func (s *Payments) resolveCreateFailure(ctx context.Context, input CreatePayment
 
 func replayPayment(payment entity.Payment, input CreatePayment) (entity.Payment, error) {
 	if payment.PayerAddress != input.Payer || payment.RecipientAddress != input.Recipient || payment.AmountWei != input.AmountWei {
-		return entity.Payment{}, fmt.Errorf("idempotency key was used with different payment data: %w", ErrConflict)
+		return entity.Payment{}, ErrIdempotencyKeyReused
 	}
 	return payment, nil
 }
@@ -158,12 +181,21 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 	if err != nil {
 		return entity.Payment{}, err
 	}
+	if payment.DepositAddress != nil {
+		return entity.Payment{}, ErrPaymentUnexpectedState
+	}
 	if payment.Status != entity.PaymentPending {
+		if payment.Status == entity.PaymentExpired {
+			return entity.Payment{}, ErrPaymentExpired
+		}
 		if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && strings.EqualFold(*payment.TransactionHash, txHash) {
 			markNoPaymentChange(ctx)
 			return payment, nil
 		}
-		return entity.Payment{}, fmt.Errorf("payment is already %s: %w", payment.Status, ErrConflict)
+		return entity.Payment{}, fmt.Errorf("payment is already %s: %w", payment.Status, ErrPaymentUnexpectedState)
+	}
+	if !payment.ExpiresAt.IsZero() && !time.Now().Before(payment.ExpiresAt) {
+		return entity.Payment{}, ErrPaymentExpired
 	}
 	if !common.IsHexHash(txHash) {
 		return entity.Payment{}, &FieldError{Field: "transactionHash", Message: "must be a 32-byte hex hash"}
@@ -171,7 +203,25 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 	if err := s.verifyTransfer(ctx, payment, txHash); err != nil {
 		return entity.Payment{}, err
 	}
-	if err := s.store.AttachTransaction(ctx, id, strings.ToLower(txHash)); err != nil {
+	var attachErr error
+	if origin, ok := s.chain.(interface {
+		OriginalOrigin(context.Context, string, string) (uint64, error)
+	}); ok {
+		writer, ok := s.store.(interface {
+			AttachTransactionWithNonce(context.Context, uuid.UUID, string, string) error
+		})
+		if !ok {
+			return entity.Payment{}, errors.New("payment repository does not support transaction origin")
+		}
+		nonce, err := origin.OriginalOrigin(ctx, txHash, payment.PayerAddress)
+		if err != nil {
+			return entity.Payment{}, diagnostic.Wrap("evm_rpc", "verify transaction origin", err)
+		}
+		attachErr = writer.AttachTransactionWithNonce(ctx, id, strings.ToLower(txHash), strconv.FormatUint(nonce, 10))
+	} else {
+		attachErr = s.store.AttachTransaction(ctx, id, strings.ToLower(txHash))
+	}
+	if err := attachErr; err != nil {
 		return s.resolveAttachFailure(ctx, id, txHash, err)
 	}
 	telemetry.RecordPaymentTransition(payment.Status, entity.PaymentSubmitted)
@@ -179,12 +229,16 @@ func (s *Payments) Submit(ctx context.Context, id uuid.UUID, txHash string) (ent
 }
 
 func (s *Payments) verifyTransfer(ctx context.Context, payment entity.Payment, txHash string) error {
-	err := s.chain.VerifyTransfer(ctx, txHash, payment.PayerAddress, payment.RecipientAddress, payment.AmountWei)
+	destination := payment.RecipientAddress
+	if payment.DepositAddress != nil {
+		destination = *payment.DepositAddress
+	}
+	err := s.chain.VerifyTransfer(ctx, txHash, payment.PayerAddress, destination, payment.AmountWei)
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, chain.ErrTransactionNotFound):
-		return fmt.Errorf("transaction is not visible on the configured chain yet: %w", ErrConflict)
+		return ErrTransactionNotFound
 	case errors.Is(err, chain.ErrInvalidTransfer):
 		return &FieldError{Field: "transactionHash", Message: err.Error()}
 	default:
@@ -196,11 +250,14 @@ func (s *Payments) verifyTransfer(ctx context.Context, payment entity.Payment, t
 }
 
 func (s *Payments) resolveAttachFailure(ctx context.Context, id uuid.UUID, txHash string, err error) (entity.Payment, error) {
+	if errors.Is(err, repository.ErrPaymentExpired) {
+		return entity.Payment{}, ErrPaymentExpired
+	}
 	if errors.Is(err, idempotency.ErrOwnershipLost) {
 		return entity.Payment{}, err
 	}
 	if repository.IsConflict(err) {
-		return entity.Payment{}, fmt.Errorf("transaction hash is already attached to a payment: %w", ErrConflict)
+		return entity.Payment{}, ErrTransactionAlreadyUsed
 	}
 	current, lookupErr := s.Get(ctx, id)
 	if lookupErr == nil && current.Status == entity.PaymentSubmitted && current.TransactionHash != nil && strings.EqualFold(*current.TransactionHash, txHash) {
@@ -208,15 +265,16 @@ func (s *Payments) resolveAttachFailure(ctx context.Context, id uuid.UUID, txHas
 		return current, nil
 	}
 	if lookupErr == nil && current.Status != entity.PaymentPending {
-		return entity.Payment{}, fmt.Errorf("payment is already %s: %w", current.Status, ErrConflict)
+		return entity.Payment{}, fmt.Errorf("payment is already %s: %w", current.Status, ErrPaymentUnexpectedState)
 	}
 	return entity.Payment{}, diagnostic.Wrap("postgresql", "attach transaction", err)
 }
 
 func (s *Payments) Reconcile(ctx context.Context) error {
+	discoveryErr := s.reconcileDiscovery(ctx)
 	payments, err := s.store.ReconciliationBatch(ctx, 100)
 	if err != nil {
-		return diagnostic.Wrap("postgresql", "load payments for reconciliation", err)
+		return errors.Join(discoveryErr, diagnostic.Wrap("postgresql", "load payments for reconciliation", err))
 	}
 	var reconcileErrors []error
 	for _, payment := range payments {
@@ -224,16 +282,19 @@ func (s *Payments) Reconcile(ctx context.Context) error {
 			reconcileErrors = append(reconcileErrors, err)
 		}
 	}
-	return errors.Join(reconcileErrors...)
+	return errors.Join(discoveryErr, errors.Join(reconcileErrors...))
 }
 
 func (s *Payments) reconcilePayment(ctx context.Context, payment entity.Payment) error {
-	if payment.TransactionHash == nil {
+	if payment.TransactionHash == nil || payment.Status == entity.PaymentReorged {
 		return nil
 	}
 	started := time.Now()
 	status, blockHash, reason, anchor, err := s.chain.Reconcile(ctx, *payment.TransactionHash, s.confirmations)
 	if err != nil {
+		if errors.Is(err, chain.ErrReceiptNotFound) && payment.ReplacementHash != nil && payment.TransactionNonce != nil && payment.Status == entity.PaymentSubmitted {
+			return s.reconcileReplacement(ctx, payment, started)
+		}
 		return s.handleReconcileError(ctx, payment, err, started)
 	}
 	if anchor == nil {

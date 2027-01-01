@@ -14,9 +14,11 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"github.com/susimsek/decentralized-payment-system-go/internal/idempotency"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
+	"github.com/susimsek/decentralized-payment-system-go/internal/tenancy"
 )
 
 type memoryKey struct {
@@ -162,14 +164,17 @@ func (s *atomicControllerStore) complete(ctx context.Context, payment entity.Pay
 func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 	store := &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	body := `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"100"}`
-	request := func(key, body string) (int, http.Header, []byte) {
+	request := func(key, body string, language ...string) (int, http.Header, []byte) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
+		if len(language) > 0 {
+			req.Header.Set("Accept-Language", language[0])
+		}
 		if key != "" {
 			req.Header.Set(idempotencyHeader, key)
 		}
@@ -203,8 +208,21 @@ func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing
 		t.Fatalf("each request needs its own ID: first=%q replay=%q", firstHeader.Get("Request-Id"), replayHeader.Get("Request-Id"))
 	}
 	conflictStatus, _, conflictBody := request("retry-key", strings.Replace(body, `"100"`, `"200"`, 1))
-	if conflictStatus != http.StatusBadRequest || !strings.Contains(string(conflictBody), `"code":"IDEMPOTENCY_ERROR"`) {
+	if conflictStatus != http.StatusBadRequest || !strings.Contains(string(conflictBody), `"code":"IDEMPOTENCY_KEY_REUSED"`) {
 		t.Fatalf("conflict = %d %s", conflictStatus, conflictBody)
+	}
+	for _, tc := range []struct{ language, title, detail string }{
+		{"en", "Idempotency Key Reused", "The idempotency key was used for a different request."},
+		{"tr", "Tekrar İşlem Anahtarı Yeniden Kullanılmış", "Tekrar işlem anahtarı farklı bir istekte kullanılmış."},
+	} {
+		status, headers, body := request("retry-key", strings.Replace(body, `"100"`, `"200"`, 1), tc.language)
+		var problem Problem
+		if err := json.Unmarshal(body, &problem); err != nil {
+			t.Fatal(err)
+		}
+		if status != http.StatusBadRequest || problem.Code != "IDEMPOTENCY_KEY_REUSED" || problem.Title != tc.title || problem.Detail != tc.detail || !strings.HasPrefix(headers.Get("Content-Type"), "application/problem+json") {
+			t.Fatalf("%s conflict = %d %s", tc.language, status, body)
+		}
 	}
 	keys.now = keys.now.Add(25 * time.Hour)
 	expiredStatus, expiredHeader, expiredBody := request("retry-key", body)
@@ -242,7 +260,7 @@ func TestIdempotencyKeyParsing(t *testing.T) {
 func TestIdempotencyKeyLengthBoundaries(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 	store := &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	for _, tc := range []struct {
 		key  string
@@ -274,12 +292,21 @@ func TestIdempotencyFailureReplayAndTransientRelease(t *testing.T) {
 	}{
 		{http.StatusInternalServerError, 1, true},
 		{http.StatusServiceUnavailable, 2, false},
+		{http.StatusBadRequest, 2, false},
+		{http.StatusUnauthorized, 2, false},
+		{http.StatusForbidden, 2, false},
+		{http.StatusTooManyRequests, 2, false},
 		{http.StatusUnprocessableEntity, 2, false},
 	} {
 		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 			server := &Server{idempotency: service.NewIdempotency(keys)}
 			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				p, _ := (testAuthenticator{key: controllerAPIKey}).Authenticate(c.Context(), controllerAPIKey)
+				c.SetContext(tenancy.WithPrincipal(c.Context(), p))
+				return c.Next()
+			})
 			app.Use(server.idempotencyMiddleware)
 			calls := 0
 			app.Post("/v1/test", func(c fiber.Ctx) error {
@@ -331,7 +358,7 @@ func TestIdempotencyTransactionSubmissionReplay(t *testing.T) {
 	store := &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}
 	id := uuid.New()
 	store.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	path := "/v1/payments/" + id.String() + "/transaction"
 	body := `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`
@@ -380,7 +407,7 @@ func TestIdempotencyTransactionSubmissionReplay(t *testing.T) {
 func TestIdempotencyValidationFailureReleasesKey(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 	store := &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	request := func(body string) int {
 		t.Helper()
@@ -406,7 +433,7 @@ func TestIdempotencyValidationFailureReleasesKey(t *testing.T) {
 
 func TestIdempotencyAuthenticatesBeforeClaim(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
-	server := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	request := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(`{}`))
 	request.Header.Set(idempotencyHeader, "key")
 	res, err := server.Handler().Test(request)
@@ -422,7 +449,7 @@ func TestIdempotencyAuthenticatesBeforeClaim(t *testing.T) {
 func TestIdempotencyConcurrentRequestReturnsConflict(t *testing.T) {
 	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
 	store := &blockingControllerStore{atomicControllerStore: &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}, started: make(chan struct{}), proceed: make(chan struct{})}
-	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	body := `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"100"}`
 	type result struct {
@@ -488,6 +515,11 @@ func TestIdempotencyStorageAndHandlerFailures(t *testing.T) {
 			keys := &faultyIdempotency{memoryIdempotency: &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}, acquireErr: tc.acquireErr, saveErr: tc.saveErr, releaseErr: tc.releaseErr, lost: tc.lost}
 			server := &Server{idempotency: service.NewIdempotency(keys)}
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error { return writeProblem(c, newProblem(500, "")) }})
+			app.Use(func(c fiber.Ctx) error {
+				p, _ := (testAuthenticator{key: controllerAPIKey}).Authenticate(c.Context(), controllerAPIKey)
+				c.SetContext(tenancy.WithPrincipal(c.Context(), p))
+				return c.Next()
+			})
 			app.Use(server.idempotencyMiddleware)
 			app.Post("/v1/test", func(c fiber.Ctx) error {
 				if tc.handlerError {
@@ -509,5 +541,79 @@ func TestIdempotencyStorageAndHandlerFailures(t *testing.T) {
 				t.Fatalf("status = %d, want %d", res.StatusCode, tc.wantStatus)
 			}
 		})
+	}
+}
+
+func TestIdempotencyTransactionNotFoundReplaysUntilNewKey(t *testing.T) {
+	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
+	base := newControllerStore()
+	id := uuid.New()
+	base.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending}
+	store := &atomicControllerStore{controllerStore: base, keys: keys}
+	chainClient := &controllerChain{err: chain.ErrTransactionNotFound}
+	server := newTestServer(service.NewPayments(store, chainClient, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
+	app := server.Handler()
+	hash := "0x" + strings.Repeat("a", 64)
+	request := func(key, language, txHash string) (int, http.Header, []byte) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/payments/"+id.String()+"/transaction", strings.NewReader(`{"transactionHash":"`+txHash+`"}`))
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Language", language)
+		req.Header.Set(idempotencyHeader, key)
+		res, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, res.Header.Clone(), body
+	}
+	status, firstHeaders, first := request("first-key", "en", hash)
+	if status != http.StatusBadRequest || !strings.Contains(string(first), `"code":"TRANSACTION_NOT_FOUND"`) {
+		t.Fatalf("first = %d %s", status, first)
+	}
+	chainClient.err = nil
+	status, headers, replay := request("first-key", "tr", hash)
+	if status != http.StatusBadRequest || headers.Get("Idempotent-Replayed") != "true" || string(replay) != string(first) || headers.Get("Request-Id") == firstHeaders.Get("Request-Id") || base.payments[id].Status != entity.PaymentPending {
+		t.Fatalf("replay = %d %s headers=%v", status, replay, headers)
+	}
+	status, _, mismatch := request("first-key", "en", "0x"+strings.Repeat("b", 64))
+	if status != http.StatusBadRequest || !strings.Contains(string(mismatch), `"code":"IDEMPOTENCY_KEY_REUSED"`) {
+		t.Fatalf("mismatch = %d %s", status, mismatch)
+	}
+	status, headers, success := request("new-key", "en", hash)
+	if status != http.StatusOK || headers.Get("Idempotent-Replayed") != "" || base.payments[id].Status != entity.PaymentSubmitted {
+		t.Fatalf("new attempt = %d %s", status, success)
+	}
+}
+
+func TestIdempotencyFieldValidationFailureReleasesKey(t *testing.T) {
+	keys := &memoryIdempotency{keys: make(map[string]memoryKey), now: time.Now()}
+	store := &atomicControllerStore{controllerStore: newControllerStore(), keys: keys}
+	app := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys)).Handler()
+	request := func(amount string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(`{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"`+amount+`"}`))
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(idempotencyHeader, "retry-validation")
+		res, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		return res.StatusCode
+	}
+	if status := request("0"); status != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid = %d", status)
+	}
+	if status := request("115792089237316195423570985008687907853269984665640564039457584007913129639936"); status != http.StatusUnprocessableEntity {
+		t.Fatalf("overflow = %d", status)
+	}
+	if status := request("100"); status != http.StatusCreated {
+		t.Fatalf("corrected = %d", status)
 	}
 }

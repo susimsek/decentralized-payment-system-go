@@ -11,11 +11,40 @@ import (
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
 
+func TestServiceUnavailablePreservesExplicitRetryDelay(t *testing.T) {
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Set("Retry-After", "7")
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	})
+	res, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") != "7" {
+		t.Fatalf("status=%d retry=%q", res.StatusCode, res.Header.Get("Retry-After"))
+	}
+}
+
+func TestReadinessServiceUnavailableIncludesRetryAfter(t *testing.T) {
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return errors.New("not ready") }).Handler()
+	res, err := app.Test(httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") != "1" {
+		t.Fatalf("status=%d retry=%q", res.StatusCode, res.Header.Get("Retry-After"))
+	}
+}
+
 func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
-	app := NewServer(nil, strings.Repeat("a", 32), func(_ context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, strings.Repeat("a", 32), func(_ context.Context) error { return nil }).Handler()
 	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000000", nil)
 	request.Header.Set("Accept-Language", "tr")
 	response, err := app.Test(request)
@@ -38,10 +67,10 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
 		t.Fatalf("decode problem: %v", err)
 	}
-	if problem.Type != "about:blank" || problem.Code != "UNAUTHORIZED" || problem.Status != http.StatusUnauthorized {
+	if problem.Type != "about:blank" || problem.Code != "API_KEY_MISSING" || problem.Status != http.StatusUnauthorized {
 		t.Fatalf("problem envelope = %#v", problem)
 	}
-	if problem.Title != "Kimlik Doğrulaması Gerekli" || problem.Detail != "Kimlik doğrulaması gerekiyor." {
+	if problem.Title != "API Anahtarı Eksik" || problem.Detail != "Bearer API anahtarı gereklidir." {
 		t.Fatalf("localized problem = %#v", problem)
 	}
 	if problem.Timestamp.IsZero() || problem.Timestamp.Location() != time.UTC {
@@ -50,19 +79,19 @@ func TestUnauthorizedResponseUsesLocalizedProblemDetails(t *testing.T) {
 }
 
 func TestAPIKeyAuthenticationContract(t *testing.T) {
-	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	app := server.Handler()
 	for _, tc := range []struct {
-		name, header, value, locale, title, challenge string
-		status                                        int
+		name, header, value, locale, title, challenge, code string
+		status                                              int
 	}{
-		{"missing", "", "", "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
-		{"legacy header", "X-API-Key", controllerAPIKey, "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
-		{"wrong scheme", "Authorization", "Basic " + controllerAPIKey, "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
-		{"missing token", "Authorization", "Bearer", "en", "Unauthorized", `Bearer realm="Restricted"`, http.StatusUnauthorized},
-		{"invalid same length", "Authorization", "Bearer " + strings.Repeat("x", len(controllerAPIKey)), "tr", "Kimlik Doğrulaması Gerekli", `Bearer realm="Restricted", error="invalid_token"`, http.StatusUnauthorized},
-		{"invalid short", "Authorization", "Bearer wrong", "en", "Unauthorized", `Bearer realm="Restricted", error="invalid_token"`, http.StatusUnauthorized},
-		{"valid", "Authorization", "Bearer " + controllerAPIKey, "en", "", "", http.StatusNotFound},
+		{"missing", "", "", "en", "API Key Missing", `Bearer realm="Restricted"`, "API_KEY_MISSING", http.StatusUnauthorized},
+		{"legacy header", "X-API-Key", controllerAPIKey, "en", "API Key Missing", `Bearer realm="Restricted"`, "API_KEY_MISSING", http.StatusUnauthorized},
+		{"wrong scheme", "Authorization", "Basic " + controllerAPIKey, "en", "API Key Missing", `Bearer realm="Restricted"`, "API_KEY_MISSING", http.StatusUnauthorized},
+		{"missing token", "Authorization", "Bearer", "en", "API Key Missing", `Bearer realm="Restricted"`, "API_KEY_MISSING", http.StatusUnauthorized},
+		{"invalid same length", "Authorization", "Bearer " + strings.Repeat("x", len(controllerAPIKey)), "tr", "API Anahtarı Geçersiz", `Bearer realm="Restricted", error="invalid_token"`, "API_KEY_INVALID", http.StatusUnauthorized},
+		{"invalid short", "Authorization", "Bearer wrong", "en", "API Key Invalid", `Bearer realm="Restricted", error="invalid_token"`, "API_KEY_INVALID", http.StatusUnauthorized},
+		{"valid", "Authorization", "Bearer " + controllerAPIKey, "en", "", "", "", http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
@@ -82,7 +111,7 @@ func TestAPIKeyAuthenticationContract(t *testing.T) {
 			if response.StatusCode != tc.status || problem.Status != tc.status {
 				t.Fatalf("status = %d, problem = %#v", response.StatusCode, problem)
 			}
-			if tc.status == http.StatusUnauthorized && (problem.Code != "UNAUTHORIZED" || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" || response.Header.Get("WWW-Authenticate") != tc.challenge || !strings.Contains(response.Header.Get("Vary"), "Accept-Language")) {
+			if tc.status == http.StatusUnauthorized && (problem.Code != tc.code || problem.Title != tc.title || response.Header.Get("Content-Type") != "application/problem+json" || response.Header.Get("WWW-Authenticate") != tc.challenge || !strings.Contains(response.Header.Get("Vary"), "Accept-Language")) {
 				t.Fatalf("authentication response = %#v, headers = %#v", problem, response.Header)
 			}
 		})
@@ -165,20 +194,21 @@ func TestHumaValidationErrorsBecomeProblemViolations(t *testing.T) {
 	}
 }
 
-func TestConflictMapsToCommonProblemDetailsCode(t *testing.T) {
-	statusError := mapError(context.Background(), service.ErrConflict)
-	problem, ok := errors.AsType[*Problem](statusError)
-	if !ok {
-		t.Fatalf("mapped conflict type = %T, want *Problem", statusError)
-	}
-	if problem.Status != http.StatusConflict {
-		t.Fatalf("status = %d, want %d", problem.Status, http.StatusConflict)
-	}
-	if problem.Code != "CONFLICT" || problem.Detail != "The request conflicts with the current resource state." {
-		t.Fatalf("problem = %#v, want shared CONFLICT catalog entry", problem)
-	}
-	if got := problem.ContentType("application/json"); got != "application/problem+json" {
-		t.Fatalf("content type = %q, want application/problem+json", got)
+func TestPaymentConflictsMapToBadRequest(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{service.ErrConflict, "BAD_REQUEST"},
+		{service.ErrIdempotencyKeyReused, "IDEMPOTENCY_KEY_REUSED"},
+		{service.ErrPaymentUnexpectedState, "PAYMENT_UNEXPECTED_STATE"},
+		{service.ErrTransactionNotFound, "TRANSACTION_NOT_FOUND"},
+		{service.ErrTransactionAlreadyUsed, "TRANSACTION_ALREADY_USED"},
+	} {
+		problem, ok := errors.AsType[*Problem](mapError(context.Background(), tc.err))
+		if !ok || problem.Status != http.StatusBadRequest || problem.Code != tc.code {
+			t.Errorf("mapError(%v) = %#v", tc.err, problem)
+		}
 	}
 }
 
@@ -192,7 +222,7 @@ func TestTranslatedOrHTTPUsesGenericTextForUnknownProblemCode(t *testing.T) {
 }
 
 func TestMissingRequiredBodyFieldUsesItsName(t *testing.T) {
-	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
 	for _, tc := range []struct {
 		name, path, body, field, language, message string
 	}{
@@ -230,7 +260,7 @@ func TestMissingRequiredBodyFieldUsesItsName(t *testing.T) {
 }
 
 func TestInvalidPathUUIDReturnsValidationError(t *testing.T) {
-	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/v1/payments/not-a-uuid", ""},
 		{http.MethodPost, "/v1/payments/not-a-uuid/transaction", `{"transactionHash":"0x` + strings.Repeat("a", 64) + `"}`},
@@ -259,7 +289,7 @@ func TestInvalidPathUUIDReturnsValidationError(t *testing.T) {
 }
 
 func TestMalformedJSONAndInvalidBodyUseDifferentStatuses(t *testing.T) {
-	app := NewServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	app := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil }).Handler()
 	for _, tc := range []struct {
 		name, body, code string
 		status           int
@@ -289,7 +319,7 @@ func TestMalformedJSONAndInvalidBodyUseDifferentStatuses(t *testing.T) {
 }
 
 func TestValidUnknownUUIDReturnsNotFound(t *testing.T) {
-	server := NewServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
+	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	request := httptest.NewRequest(http.MethodGet, "/v1/payments/00000000-0000-0000-0000-000000000001", nil)
 	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
 	response, err := server.Handler().Test(request)

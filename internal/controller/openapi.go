@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
@@ -12,13 +13,14 @@ var commonProblemResponses = map[string]struct {
 	status            int
 }{
 	"400": {"BadRequest", "Malformed or invalid request.", http.StatusBadRequest},
-	"401": {"Unauthorized", "Authentication is required.", http.StatusUnauthorized},
-	"404": {"PaymentNotFound", "Payment not found.", http.StatusNotFound},
+	"401": {"Unauthorized", "Authentication failed. Merchant API key error codes are API_KEY_MISSING, API_KEY_INVALID, and API_KEY_EXPIRED; operator signature failures use SIGNATURE_INVALID or SIGNATURE_REPLAYED.", http.StatusUnauthorized},
+	"404": {"ResourceNotFound", "Resource not found.", http.StatusNotFound},
 }
 
 var validationExampleFields = map[string]string{
 	"createPayment":            "amountWei",
 	"submitPaymentTransaction": "transactionHash",
+	"submitDiscoveryHint":      "transactionHash",
 	"getPayment":               "id",
 }
 
@@ -36,9 +38,13 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 	addDefaultProblem(openapi, operation)
 	operation.Parameters = append(operation.Parameters, &huma.Param{Ref: "#/components/parameters/AcceptLanguage"})
 	addIdempotencyHeaders(operation)
+	addRateLimitResponse(openapi, operation)
 	for code, response := range operation.Responses {
 		if response == nil || response.Ref != "" {
 			continue
+		}
+		if code == "403" {
+			addPermissionDeniedExample(response, operation)
 		}
 		if code == "422" {
 			addValidationExample(response, operation.OperationID)
@@ -53,12 +59,18 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 		// Share only Huma's standard generated response; keep custom responses intact.
 		if _, exists := openapi.Components.Responses[common.name]; !exists {
 			shared := &huma.Response{Description: common.description, Content: response.Content}
+			if code == "401" {
+				media := *response.Content["application/problem+json"]
+				media.Examples = authenticationExamples()
+				shared.Content = map[string]*huma.MediaType{"application/problem+json": &media}
+			}
 			addRequestIDHeader(shared)
 			openapi.Components.Responses[common.name] = shared
 		}
 		operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
 	}
 	addRequestIDHeaders(operation)
+	addServiceUnavailableHeader(operation)
 }
 
 func addRequestIDHeaders(operation *huma.Operation) {
@@ -74,11 +86,17 @@ func addRequestIDHeader(response *huma.Response) {
 		response.Headers = make(map[string]*huma.Param)
 	}
 	response.Headers["Request-Id"] = &huma.Param{Description: "Server-generated identifier for this HTTP request.", Schema: &huma.Schema{Type: "string"}}
+	response.Headers["Cache-Control"] = &huma.Param{Description: "Tenant and credential responses must not be stored.", Schema: &huma.Schema{Type: "string", Enum: []any{"no-store"}}}
 }
 
 func addIdempotencyHeaders(operation *huma.Operation) {
-	if operation.OperationID != "createPayment" && operation.OperationID != "submitPaymentTransaction" {
+	if operation.OperationID != "createPayment" && operation.OperationID != "submitPaymentTransaction" && operation.OperationID != "createAPIKey" && operation.OperationID != "rollAPIKey" && operation.OperationID != "createTreasuryChallenge" && operation.OperationID != "submitTreasury" && operation.OperationID != "cancelTreasury" && operation.OperationID != "operatorCreateAccount" && operation.OperationID != "operatorUpdateAccount" && operation.OperationID != "operatorRecoverKey" {
 		return
+	}
+	for _, parameter := range operation.Parameters {
+		if parameter != nil && strings.EqualFold(parameter.Name, "Idempotency-Key") {
+			parameter.Description = strings.TrimSpace(parameter.Description + " Executed business errors replay for 24 hours; input validation, authorization, rate limits and temporary unavailability are not stored. Replayed errors retain their original language.")
+		}
 	}
 	for _, code := range []string{"200", "201", "409"} {
 		response := operation.Responses[code]
@@ -88,7 +106,11 @@ func addIdempotencyHeaders(operation *huma.Operation) {
 		if response.Headers == nil {
 			response.Headers = make(map[string]*huma.Param)
 		}
-		response.Headers["Idempotent-Replayed"] = &huma.Param{Description: "True when the stored first response is replayed.", Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
+		description := "True when the stored first response is replayed."
+		if operation.OperationID == "createAPIKey" || operation.OperationID == "rollAPIKey" || operation.OperationID == "operatorCreateAccount" || operation.OperationID == "operatorUpdateAccount" || operation.OperationID == "operatorRecoverKey" {
+			description = "True when the stored response is replayed; the secret is omitted."
+		}
+		response.Headers["Idempotent-Replayed"] = &huma.Param{Description: description, Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
 	}
 }
 
@@ -103,6 +125,10 @@ func addValidationExample(response *huma.Response, operationID string) {
 	if field == "" || media == nil || media.Example != nil || len(media.Examples) != 0 {
 		return
 	}
+	code := "INVALID_VALUE"
+	if operationID == "createPayment" {
+		code = "AMOUNT_TOO_SMALL"
+	}
 	media.Examples = map[string]*huma.Example{
 		"validationError": {
 			Summary: "Validation error.",
@@ -110,8 +136,101 @@ func addValidationExample(response *huma.Response, operationID string) {
 				"type": "about:blank", "title": message.Text("en", "error.VALIDATION_ERROR.title"),
 				"status": http.StatusUnprocessableEntity, "detail": message.Text("en", "error.VALIDATION_ERROR.detail"),
 				"code": "VALIDATION_ERROR", "timestamp": "2026-12-10T18:30:00Z",
-				"violations": []map[string]string{{"field": field, "code": "INVALID_VALUE", "message": message.Text("en", validationMessageKey("INVALID_VALUE", field))}},
+				"violations": []map[string]string{{"field": field, "code": code, "message": message.Text("en", validationMessageKey(code, field))}},
 			},
 		},
 	}
+	if operationID == "createPayment" {
+		media.Examples["amountTooLarge"] = &huma.Example{
+			Summary: "Amount exceeds uint256 maximum.",
+			Value: map[string]any{
+				"type": "about:blank", "title": message.Text("en", "error.VALIDATION_ERROR.title"),
+				"status": http.StatusUnprocessableEntity, "detail": message.Text("en", "error.VALIDATION_ERROR.detail"),
+				"code": "VALIDATION_ERROR", "timestamp": "2026-12-10T18:30:00Z",
+				"violations": []map[string]string{{"field": "amountWei", "code": "AMOUNT_TOO_LARGE", "message": message.Text("en", "validation.payment.amountTooLarge")}},
+			},
+		}
+	}
+}
+
+func authenticationExamples() map[string]*huma.Example {
+	examples := make(map[string]*huma.Example, 6)
+	for _, code := range []string{"API_KEY_MISSING", "API_KEY_INVALID", "API_KEY_EXPIRED", "SIGNATURE_INVALID", "SIGNATURE_REPLAYED", "UNAUTHORIZED"} {
+		examples[code] = &huma.Example{Summary: message.Text("en", "error."+code+".title"), Value: map[string]any{
+			"type": "about:blank", "title": message.Text("en", "error."+code+".title"), "status": http.StatusUnauthorized,
+			"detail": message.Text("en", "error."+code+".detail"), "code": code, "timestamp": "2026-12-10T18:30:00Z",
+		}}
+	}
+	return examples
+}
+
+func addPermissionDeniedExample(response *huma.Response, operation *huma.Operation) {
+	merchant := false
+	for _, security := range operation.Security {
+		if _, ok := security["bearerAuth"]; ok {
+			merchant = true
+			break
+		}
+	}
+	media := response.Content["application/problem+json"]
+	if !merchant || response.Description != http.StatusText(http.StatusForbidden) || !isStandardProblemMedia(media) {
+		return
+	}
+	response.Description = "The API key lacks the required permission (PERMISSION_DENIED), or live mode is not enabled for the account (TESTMODE_CHARGES_ONLY)."
+	media.Examples = map[string]*huma.Example{"permissionDenied": {
+		Summary: message.Text("en", "error.PERMISSION_DENIED.title"),
+		Value: map[string]any{
+			"type": "about:blank", "title": message.Text("en", "error.PERMISSION_DENIED.title"),
+			"status": http.StatusForbidden, "detail": message.Text("en", "error.PERMISSION_DENIED.detail"),
+			"code": "PERMISSION_DENIED", "timestamp": "2026-12-10T18:30:00Z",
+		},
+	}, "testmodeChargesOnly": {
+		Summary: message.Text("en", "error.TESTMODE_CHARGES_ONLY.title"),
+		Value: map[string]any{
+			"type": "about:blank", "title": message.Text("en", "error.TESTMODE_CHARGES_ONLY.title"),
+			"status": http.StatusForbidden, "detail": message.Text("en", "error.TESTMODE_CHARGES_ONLY.detail"),
+			"code": "TESTMODE_CHARGES_ONLY", "timestamp": "2026-12-10T18:30:00Z",
+		},
+	}}
+}
+
+func addRateLimitResponse(openapi *huma.OpenAPI, operation *huma.Operation) {
+	merchant := false
+	for _, security := range operation.Security {
+		if _, ok := security["bearerAuth"]; ok {
+			merchant = true
+			break
+		}
+	}
+	if !merchant {
+		return
+	}
+	if _, exists := operation.Responses["429"]; exists {
+		return
+	}
+	if _, exists := openapi.Components.Responses["RateLimit"]; !exists {
+		response := &huma.Response{Description: "Request limit exceeded (RATE_LIMIT); retry after the indicated number of seconds.",
+			Content: map[string]*huma.MediaType{"application/problem+json": {
+				Schema: &huma.Schema{Ref: "#/components/schemas/Problem"},
+				Example: map[string]any{"type": "about:blank", "status": http.StatusTooManyRequests,
+					"title": message.Text("en", "error.RATE_LIMIT.title"), "detail": message.Text("en", "error.RATE_LIMIT.detail"),
+					"code": "RATE_LIMIT", "timestamp": "2026-12-10T18:30:00Z"},
+			}},
+			Headers: map[string]*huma.Param{"Retry-After": {Description: "Seconds to wait before retrying.", Schema: &huma.Schema{Type: "integer"}}},
+		}
+		addRequestIDHeader(response)
+		openapi.Components.Responses["RateLimit"] = response
+	}
+	operation.Responses["429"] = &huma.Response{Ref: "#/components/responses/RateLimit"}
+}
+
+func addServiceUnavailableHeader(operation *huma.Operation) {
+	response := operation.Responses["503"]
+	if response == nil || response.Ref != "" {
+		return
+	}
+	if response.Headers == nil {
+		response.Headers = make(map[string]*huma.Param)
+	}
+	response.Headers["Retry-After"] = &huma.Param{Description: "Seconds to wait before retrying an application-generated 503 response.", Schema: &huma.Schema{Type: "integer"}}
 }

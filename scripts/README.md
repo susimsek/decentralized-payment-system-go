@@ -6,7 +6,7 @@
 - PostgreSQL with the project migration applied
 - Two independent EVM JSON-RPC endpoints with the configured chain ID and finalized block support
 - k6 v2.4.0, `curl`, and Python 3
-- An API `API_KEY` value containing at least 32 characters
+- A provisioned account API key with `payments.write` permission, supplied to k6 as `API_KEY`
 - Grafana OTel LGTM if exporting and reviewing telemetry locally
 
 ## Apply the schema and run the API
@@ -18,6 +18,8 @@ set -a
 source .env
 set +a
 ./scripts/migrate.sh
+go run ./cmd/payment-admin -name example-merchant
+# Save the displayed secret key securely for API requests and k6.
 ./scripts/run-local.sh
 ```
 

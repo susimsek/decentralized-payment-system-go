@@ -2,9 +2,9 @@
 
 ## Current status
 
-The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL persistence and migration, non-custodial native-transfer validation, receipt reconciliation, RFC 9457/localized errors, OTLP telemetry, k6 intent workload, CI, Compose, and Helm. The local unit suite passes at 92.3% coverage, including `cmd/payment-api/main.go`, using mocks and fakes only; it does not start PostgreSQL or EVM services.
+The standalone Go MVP foundation is implemented: payment-intent API, PostgreSQL persistence and migration, non-custodial native-transfer validation, receipt reconciliation, RFC 9457/localized errors, OTLP telemetry, k6 intent workload, CI, Compose, and Helm. The local unit suite covers the API, operator command, account key management, payment isolation and startup paths using mocks and fakes only; it does not start PostgreSQL or EVM services.
 
-SonarCloud analysis of commit `bc05c2b` reports 91% coverage, zero bugs, vulnerabilities, code smells, and security hotspots, and a passing quality gate. The same commit passed CI, including amd64 and arm64 image builds and Docker Hub publication. Later commits require their own CI and analysis results. No public-network transaction or load benchmark has been run.
+SonarCloud analysis of commit `39cff38` reported 90.2% coverage, zero bugs, vulnerabilities, code smells, and security hotspots, and a passing quality gate. The same commit passed CI, including amd64 and arm64 image builds and Docker Hub publication. Uncommitted and later changes require their own CI and analysis results. No public-network transaction or load benchmark has been run.
 
 ## Next steps
 
@@ -18,9 +18,16 @@ Completed items are retained alongside the remaining work for context.
 - [x] Add Fiber/Huma typed operations, generated OpenAPI, API-key boundary, health endpoints, and RFC 9457 errors with English/Turkish messages.
 - [x] Add PostgreSQL payment/status-history schema and explicit migration workflow.
 - [x] Add idempotent payment creation, integer amount validation, and client transaction validation.
-- [x] Add bounded receipt reconciliation, confirmation policy, append-only status events, and reorg state handling.
-- [ ] Add payment-intent expiry and verify expiry before transaction attachment.
-- [ ] Define merchant/user-scoped authentication and authorization beyond the MVP service API key.
+- [x] Add bounded receipt reconciliation, confirmation policy, append-only status events, and retry of unresolved receipts.
+- [x] Implement an evidence-backed replacement workflow: retain a replacement candidate and verify its sender, nonce, finalized receipt and canonical inclusion independently with both providers. Missing receipts, changed block hashes and account nonce increases alone are not proof.
+- [x] Add payment-intent expiry and verify expiry before transaction attachment.
+- [x] Implement optional automatic discovery for top-level native transfers to isolated forwarder addresses, with per-payment cursors, two-provider finalized evidence, fenced persistence and unit tests. Treasury flush remains an external operation.
+- [x] Group equal-cursor discovery scans and accept account-scoped transaction hash hints as bounded scan priority without skipping blocks or trusting the hint as payment evidence.
+- [x] Record and expose separately classified finalized deposits, including late, mismatched and repeated transfers, and continue scanning after intent completion or expiry.
+- [ ] Independently verify the configured factory and implementation deployment, native transfer discovery, PostgreSQL concurrency and permissionless flush against a disposable EVM and database before relying on this flow; unit mocks cannot establish these properties.
+- [x] Add PostgreSQL-shared account/mode and failed-authentication IP rate limits with localized 429 and Retry-After, plus per-process admission protection.
+- [x] Add account-scoped secret/restricted API keys, mode isolation, key rotation/revocation, operator bootstrap/recovery and append-only key audit.
+- [x] Add signed operator account creation, live access updates, key recovery, and idempotent retries with secret-redacted replays.
 - [x] Add focused tests for idempotency, input validation, transaction attachment, reconciliation, and localized Problem Details.
 - [x] Cover application code to at least 90% with in-memory fakes and mocks, including `cmd/payment-api/main.go`; exclude only the k6 workload script from Sonar coverage; do not add integration tests.
 - [ ] Verify generated OpenAPI responses and all route/status/media-type behavior against a running service.

@@ -67,6 +67,10 @@ func (s *Server) idempotencyMiddleware(c fiber.Ctx) error {
 	if c.Method() != http.MethodPost || c.Response().StatusCode() >= http.StatusBadRequest {
 		return c.Next()
 	}
+	parts := strings.Split(strings.TrimSuffix(c.Path(), "/"), "/")
+	if len(parts) == 5 && parts[1] == "v1" && parts[2] == "payments" && parts[4] == "transactions" {
+		return c.Next()
+	}
 	key, present, err := parseIdempotencyKey(c.Request().Header.PeekAll(idempotencyHeader))
 	if err != nil {
 		return writeProblem(c, newProblem(http.StatusBadRequest, ""))
@@ -91,7 +95,15 @@ func (s *Server) idempotencyMiddleware(c fiber.Ctx) error {
 }
 
 func (s *Server) claimIdempotency(c fiber.Ctx, key string, body []byte) (*idempotency.Claim, bool, error) {
-	outcome, claim, saved, err := s.idempotency.Acquire(c.Context(), key, c.Method(), c.OriginalURL(), body)
+	var outcome idempotency.Outcome
+	var claim *idempotency.Claim
+	var saved *idempotency.Response
+	var err error
+	if isOperatorPath(c.Path()) {
+		outcome, claim, saved, err = s.idempotency.AcquireOperator(c.Context(), key, c.Method(), c.OriginalURL(), body)
+	} else {
+		outcome, claim, saved, err = s.idempotency.Acquire(c.Context(), key, c.Method(), c.OriginalURL(), body)
+	}
 	if err != nil {
 		var state interface{ SQLState() string }
 		if errors.As(err, &state) && state.SQLState() == "55P03" {
@@ -102,7 +114,7 @@ func (s *Server) claimIdempotency(c fiber.Ctx, key string, body []byte) (*idempo
 	}
 	switch outcome {
 	case idempotency.DifferentRequest:
-		return nil, true, writeIdempotencyProblem(c, http.StatusBadRequest, "IDEMPOTENCY_ERROR")
+		return nil, true, writeIdempotencyProblem(c, http.StatusBadRequest, "IDEMPOTENCY_KEY_REUSED")
 	case idempotency.InUse:
 		return nil, true, writeIdempotencyProblem(c, http.StatusConflict, "IDEMPOTENCY_KEY_IN_USE")
 	case idempotency.Replay:
@@ -135,7 +147,7 @@ func (s *Server) finishIdempotency(c fiber.Ctx, cleanup context.Context, claim *
 		}
 	}
 	status := c.Response().StatusCode()
-	if unsavedIdempotencyStatus(status) {
+	if unsavedIdempotencyResponse(status, c.Response().Body()) {
 		s.releaseIdempotency(cleanup, claim)
 		return nil
 	}
@@ -153,9 +165,19 @@ func (s *Server) finishIdempotency(c fiber.Ctx, cleanup context.Context, claim *
 	return s.saveIdempotencyResponse(c, cleanup, claim, body, response)
 }
 
-func unsavedIdempotencyStatus(status int) bool {
+// Responses rejected before execution can be retried with the same key. Domain
+// 400s are replayed, including a transaction that has not propagated yet.
+func unsavedIdempotencyResponse(status int, body []byte) bool {
 	switch status {
-	case 400, 401, 403, 422, 429, 503:
+	case http.StatusBadRequest:
+		var problem struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(body, &problem) != nil || problem.Code == "" {
+			return true
+		}
+		return problem.Code == "BAD_REQUEST"
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return true
 	default:
 		return false

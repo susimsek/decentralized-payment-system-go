@@ -108,11 +108,12 @@ func TestIdempotencyLockAndCompleteAreTransactional(t *testing.T) {
 	claim := &idempotency.Claim{Key: "key", Owner: uuid.New(), Render: func(entity.Payment) (idempotency.Response, error) {
 		return idempotency.Response{Status: 201, Body: json.RawMessage(`{"status":"pending"}`)}, nil
 	}}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	payment := entity.Payment{ID: uuid.New(), IdempotencyKey: claim.Owner.String(), Status: entity.PaymentPending}
 	mock.ExpectBegin()
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}).AddRow(claim.Key))
+	expectActiveTreasury(mock, "")
 	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectExec(`UPDATE "idempotency_keys" SET "response"=\$1::jsonb`).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -129,7 +130,7 @@ func TestIdempotencyLockAndCompleteAreTransactional(t *testing.T) {
 func TestIdempotencyOwnershipLossRollsBackPayment(t *testing.T) {
 	payments, mock := mockRepository(t)
 	claim := &idempotency.Claim{Key: "key", Owner: uuid.New()}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	mock.ExpectBegin()
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}))
@@ -151,7 +152,7 @@ func TestIdempotencySubmissionCommitsResponseWithPayment(t *testing.T) {
 		}
 		return idempotency.Response{Status: 200, Body: json.RawMessage(`{"status":"submitted"}`)}, nil
 	}}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	id := uuid.New()
 	hash := "0x" + strings.Repeat("a", 64)
 	pending := entity.Payment{ID: id, IdempotencyKey: uuid.NewString(), Status: entity.PaymentPending}
@@ -160,10 +161,11 @@ func TestIdempotencySubmissionCommitsResponseWithPayment(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}).AddRow(claim.Key))
-	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(pending))
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3 ORDER BY "payments"\."id" LIMIT \$4`).WithArgs(repositoryTestAccount, false, id, 1).WillReturnRows(paymentRows(pending))
+	mock.ExpectExec(`INSERT INTO "payment_transaction_hashes"`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE "payments"`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 ORDER BY "payments"\."id" LIMIT \$2`).WithArgs(id, 1).WillReturnRows(paymentRows(submitted))
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3 ORDER BY "payments"\."id" LIMIT \$4`).WithArgs(repositoryTestAccount, false, id, 1).WillReturnRows(paymentRows(submitted))
 	mock.ExpectExec(`UPDATE "idempotency_keys" SET "response"=\$1::jsonb`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	if err := payments.AttachTransaction(ctx, id, hash); err != nil || claim.Response == nil || claim.Response.Status != 200 {
@@ -179,10 +181,11 @@ func TestIdempotencyResponseFailureRollsBackPayment(t *testing.T) {
 	claim := &idempotency.Claim{Key: "key", Owner: uuid.New(), Render: func(entity.Payment) (idempotency.Response, error) {
 		return idempotency.Response{Status: 201, Body: json.RawMessage(`{}`)}, nil
 	}}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	mock.ExpectBegin()
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}).AddRow(claim.Key))
+	expectActiveTreasury(mock, "")
 	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectExec(`UPDATE "idempotency_keys" SET "response"=\$1::jsonb`).WillReturnError(errors.New("response write failed"))
@@ -256,10 +259,11 @@ func TestIdempotencyClearsUncommittedResponseWhenCommitFails(t *testing.T) {
 	claim := &idempotency.Claim{Key: "key", Owner: uuid.New(), Render: func(entity.Payment) (idempotency.Response, error) {
 		return idempotency.Response{Status: 201, Body: []byte(`{}`)}, nil
 	}}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	mock.ExpectBegin()
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}).AddRow(claim.Key))
+	expectActiveTreasury(mock, "")
 	mock.ExpectExec(`INSERT INTO "payments"`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectExec(`UPDATE "idempotency_keys" SET "response"=\$1::jsonb`).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -307,7 +311,7 @@ func TestIdempotencyCompletionRejectsUnserializableResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			payments, _ := mockRepository(t)
 			claim := &idempotency.Claim{Key: "key", Owner: uuid.New(), Render: tc.render}
-			ctx := idempotency.WithClaim(context.Background(), claim)
+			ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 			if err := completeIdempotency(ctx, payments.db, entity.Payment{}); err == nil || claim.Response != nil {
 				t.Fatalf("complete = %v, response %#v", err, claim.Response)
 			}
@@ -318,7 +322,7 @@ func TestIdempotencyCompletionRejectsUnserializableResults(t *testing.T) {
 func TestIdempotencyLockPropagatesDatabaseErrors(t *testing.T) {
 	payments, mock := mockRepository(t)
 	claim := &idempotency.Claim{Key: "key", Owner: uuid.New()}
-	ctx := idempotency.WithClaim(context.Background(), claim)
+	ctx := idempotency.WithClaim(repositoryTestContext(), claim)
 	mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnError(errors.New("connection failure"))
 	if err := lockIdempotency(ctx, payments.db); err == nil {
 		t.Fatal("lock failure ignored")

@@ -108,10 +108,20 @@ func completeIdempotency(ctx context.Context, tx *gorm.DB, payment entity.Paymen
 	if err != nil {
 		return err
 	}
-	if !json.Valid(response.Body) {
+	return storeIdempotencyResponse(ctx, tx, response, response)
+}
+
+// storeIdempotencyResponse stores a safe replay and returns the first response
+// separately; secrets shown only once must never be stored in the replay.
+func storeIdempotencyResponse(ctx context.Context, tx *gorm.DB, replay, first idempotency.Response) error {
+	claim := idempotency.FromContext(ctx)
+	if claim == nil {
+		return nil
+	}
+	if !json.Valid(replay.Body) {
 		return errors.New("idempotency response is not JSON")
 	}
-	encoded, err := json.Marshal(response)
+	encoded, err := json.Marshal(replay)
 	if err != nil {
 		return err
 	}
@@ -122,7 +132,7 @@ func completeIdempotency(ctx context.Context, tx *gorm.DB, payment entity.Paymen
 	if result.RowsAffected != 1 {
 		return idempotency.ErrOwnershipLost
 	}
-	claim.Response = &response
+	claim.Response = &first
 	return nil
 }
 
@@ -152,6 +162,14 @@ func (s *Idempotency) Prune(ctx context.Context) error {
 		}
 		if result.RowsAffected < 1000 {
 			return nil
+		}
+	}
+}
+
+func clearFailedClaim(ctx context.Context, err error) {
+	if err != nil {
+		if claim := idempotency.FromContext(ctx); claim != nil {
+			claim.Response = nil
 		}
 	}
 }

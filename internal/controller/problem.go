@@ -11,6 +11,7 @@ import (
 	"github.com/danielgtaylor/huma/v2/validation"
 	"github.com/gofiber/fiber/v3"
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
+	"github.com/susimsek/decentralized-payment-system-go/internal/service"
 )
 
 const errorMessagePrefix = "error."
@@ -85,6 +86,9 @@ func problemCode(status int) string {
 }
 
 func localizeProblem(problem *Problem, ctx fiber.Ctx) {
+	if problem.Status == http.StatusServiceUnavailable && ctx.GetRespHeader("Retry-After") == "" {
+		ctx.Set("Retry-After", "1")
+	}
 	locale := message.Locale(ctx.Get(fiber.HeaderAcceptLanguage))
 	ctx.Vary(fiber.HeaderAcceptLanguage)
 	problem.Title = translatedOrHTTP(locale, problem.Code, "title")
@@ -116,6 +120,12 @@ func validationCode(message string) string {
 }
 
 func validationMessageKey(code, field string) string {
+	if field == "amountWei" && code == "AMOUNT_TOO_SMALL" {
+		return "validation.payment.amountTooSmall"
+	}
+	if field == "amountWei" && code == "AMOUNT_TOO_LARGE" {
+		return "validation.payment.amountTooLarge"
+	}
 	if code == "REQUIRED" {
 		return "validation.required"
 	}
@@ -155,9 +165,11 @@ func requiredBodyField(messageText string) string {
 
 func violationForError(err error) Violation {
 	field, messageText := "request", err.Error()
+	var value any
 	var detailer huma.ErrorDetailer
 	if errors.As(err, &detailer) && detailer.ErrorDetail() != nil {
 		detail := detailer.ErrorDetail()
+		value = detail.Value
 		messageText = detail.Message
 		field = strings.TrimPrefix(detail.Location, "body.")
 		field = strings.TrimPrefix(field, "header.")
@@ -172,6 +184,13 @@ func violationForError(err error) Violation {
 		}
 	}
 	code := validationCode(messageText)
+	if field == "amountWei" && code == "INVALID_VALUE" {
+		if amount, ok := value.(string); ok {
+			if amountCode := service.AmountWeiValidationCode(amount); amountCode != "" {
+				code = amountCode
+			}
+		}
+	}
 	key := validationMessageKey(code, field)
 	return Violation{Field: field, Code: code, Message: message.Text("en", key), messageKey: key}
 }
@@ -186,7 +205,19 @@ func init() {
 			if err == nil {
 				continue
 			}
-			problem.Violations = append(problem.Violations, violationForError(err))
+			violation := violationForError(err)
+			duplicate := false
+			if violation.Field == "amountWei" {
+				for _, previous := range problem.Violations {
+					if previous.Field == violation.Field && previous.Code == violation.Code {
+						duplicate = true
+						break
+					}
+				}
+			}
+			if !duplicate {
+				problem.Violations = append(problem.Violations, violation)
+			}
 		}
 		return problem
 	}

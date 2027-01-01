@@ -24,6 +24,7 @@ type Client struct {
 	rpc     *ethclient.Client
 	chainID *big.Int
 	timeout time.Duration
+	origins *originCache
 }
 
 func Dial(ctx context.Context, endpoint string, chainID uint64, timeout time.Duration) (*Client, error) {
@@ -41,10 +42,20 @@ func Dial(ctx context.Context, endpoint string, chainID uint64, timeout time.Dur
 		rpc.Close()
 		return nil, fmt.Errorf("EVM chain ID mismatch: configured %s, RPC reports %s", wanted, actual)
 	}
-	return &Client{rpc: rpc, chainID: wanted, timeout: timeout}, nil
+	origins, err := newOriginCache()
+	if err != nil {
+		rpc.Close()
+		return nil, err
+	}
+	return &Client{rpc: rpc, chainID: wanted, timeout: timeout, origins: origins}, nil
 }
 
-func (c *Client) Close() { c.rpc.Close() }
+func (c *Client) Close() {
+	if c.origins != nil {
+		c.origins.entries.Close()
+	}
+	c.rpc.Close()
+}
 
 func (c *Client) Ready(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -76,7 +87,7 @@ func (c *Client) VerifyTransfer(ctx context.Context, txHash, payer, recipient, a
 	if tx.Value().String() != amount {
 		return fmt.Errorf("transaction amount does not match payment: %w", ErrInvalidTransfer)
 	}
-	from, err := types.Sender(types.LatestSignerForChainID(c.chainID), tx)
+	from, err := c.transactionSender(tx)
 	if err != nil {
 		return fmt.Errorf("recover transaction sender: %w: %w", err, ErrInvalidTransfer)
 	}
