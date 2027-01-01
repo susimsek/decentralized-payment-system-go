@@ -140,18 +140,9 @@ func (v *Verified) ScanNativeBlockGroup(ctx context.Context, height uint64, targ
 	if len(targets) == 0 || len(targets) > 100 || confirmations == 0 {
 		return nil, ErrInvalidTransfer
 	}
-	selectors := make(map[common.Address]nativeSelector, len(targets))
-	for _, t := range targets {
-		address := common.HexToAddress(t.Address)
-		amount, ok := new(big.Int).SetString(t.AmountWei, 10)
-		all := t.Payer == "" && t.AmountWei == ""
-		if !common.IsHexAddress(t.Address) || address == (common.Address{}) || (!all && (!common.IsHexAddress(t.Payer) || common.HexToAddress(t.Payer) == (common.Address{}) || !ok || amount.Sign() <= 0 || amount.String() != t.AmountWei)) {
-			return nil, ErrInvalidTransfer
-		}
-		if _, exists := selectors[address]; exists {
-			return nil, ErrInvalidTransfer
-		}
-		selectors[address] = nativeSelector{all: all, payer: common.HexToAddress(t.Payer), amount: amount}
+	selectors, err := nativeSelectors(targets)
+	if err != nil {
+		return nil, err
 	}
 	first, ok := v.primary.(nativeBlockProvider)
 	if !ok {
@@ -198,43 +189,8 @@ func (v *Verified) ScanNativeBlockGroup(ctx context.Context, height uint64, targ
 	for address := range selectors {
 		scans[address] = NativeScan{BlockNumber: height, BlockHash: block.Hash().Hex(), BlockTime: time.Unix(int64(blockTime), 0).UTC()}
 	}
-	for index, tx := range block.Transactions() {
-		if tx.To() == nil || len(tx.Data()) != 0 || tx.Value().Sign() <= 0 {
-			continue
-		}
-		selector, found := selectors[*tx.To()]
-		if !found || (!selector.all && tx.Value().Cmp(selector.amount) != 0) {
-			continue
-		}
-		if tx.ChainId() == nil || !tx.ChainId().IsUint64() || tx.ChainId().Uint64() != anchor.ChainID {
-			continue
-		}
-		sender, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx)
-		if err != nil {
-			return nil, &TargetScanError{Address: *tx.To(), Err: fmt.Errorf("recover discovery transaction sender: %w", ErrInvalidTransfer)}
-		}
-		if !selector.all && sender != selector.payer {
-			continue
-		}
-		status, receiptBlock, _, _, err := v.Reconcile(ctx, tx.Hash().Hex(), confirmations)
-		if err != nil {
-			return nil, &TargetScanError{Address: *tx.To(), Err: err}
-		}
-		if status == "submitted" {
-			return nil, &TargetScanError{Address: *tx.To(), Err: ErrReceiptUncertain}
-		}
-		if receiptBlock != block.Hash().Hex() {
-			return nil, &TargetScanError{Address: *tx.To(), Err: ErrProviderDisagreement}
-		}
-		if status == "failed" {
-			continue
-		}
-		if status != "confirmed" {
-			return nil, &TargetScanError{Address: *tx.To(), Err: ErrReceiptUncertain}
-		}
-		result := scans[*tx.To()]
-		result.Transfers = append(result.Transfers, NativeTransfer{Hash: tx.Hash().Hex(), Sender: sender.Hex(), AmountWei: tx.Value().String(), Nonce: tx.Nonce(), TransactionIndex: uint64(index)})
-		scans[*tx.To()] = result
+	if err := v.collectNativeTransfers(ctx, block, anchor.ChainID, selectors, scans, confirmations); err != nil {
+		return nil, err
 	}
 	canonical, err = v.agreedBlockHash(ctx, height)
 	if err != nil {
@@ -258,6 +214,76 @@ func (v *Verified) ScanNativeBlockGroup(ctx context.Context, height uint64, targ
 		scans[address] = result
 	}
 	return scans, nil
+}
+
+func nativeSelectors(targets []NativeTarget) (map[common.Address]nativeSelector, error) {
+	selectors := make(map[common.Address]nativeSelector, len(targets))
+	for _, t := range targets {
+		address := common.HexToAddress(t.Address)
+		amount, ok := new(big.Int).SetString(t.AmountWei, 10)
+		all := t.Payer == "" && t.AmountWei == ""
+		if !common.IsHexAddress(t.Address) || address == (common.Address{}) || (!all && (!common.IsHexAddress(t.Payer) || common.HexToAddress(t.Payer) == (common.Address{}) || !ok || amount.Sign() <= 0 || amount.String() != t.AmountWei)) {
+			return nil, ErrInvalidTransfer
+		}
+		if _, exists := selectors[address]; exists {
+			return nil, ErrInvalidTransfer
+		}
+		selectors[address] = nativeSelector{all: all, payer: common.HexToAddress(t.Payer), amount: amount}
+	}
+	return selectors, nil
+}
+
+func (v *Verified) collectNativeTransfers(ctx context.Context, block *types.Block, chainID uint64, selectors map[common.Address]nativeSelector, scans map[common.Address]NativeScan, confirmations uint64) error {
+	for index, tx := range block.Transactions() {
+		transfer, err := v.nativeTransfer(ctx, block, tx, chainID, selectors, confirmations)
+		if err != nil {
+			return err
+		}
+		if transfer != nil {
+			transfer.TransactionIndex = uint64(index)
+			result := scans[*tx.To()]
+			result.Transfers = append(result.Transfers, *transfer)
+			scans[*tx.To()] = result
+		}
+	}
+	return nil
+}
+
+func (v *Verified) nativeTransfer(ctx context.Context, block *types.Block, tx *types.Transaction, chainID uint64, selectors map[common.Address]nativeSelector, confirmations uint64) (*NativeTransfer, error) {
+	if tx.To() == nil || len(tx.Data()) != 0 || tx.Value().Sign() <= 0 {
+		return nil, nil
+	}
+	selector, found := selectors[*tx.To()]
+	if !found || (!selector.all && tx.Value().Cmp(selector.amount) != 0) {
+		return nil, nil
+	}
+	if tx.ChainId() == nil || !tx.ChainId().IsUint64() || tx.ChainId().Uint64() != chainID {
+		return nil, nil
+	}
+	sender, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx)
+	if err != nil {
+		return nil, &TargetScanError{Address: *tx.To(), Err: fmt.Errorf("recover discovery transaction sender: %w", ErrInvalidTransfer)}
+	}
+	if !selector.all && sender != selector.payer {
+		return nil, nil
+	}
+	status, receiptBlock, _, _, err := v.Reconcile(ctx, tx.Hash().Hex(), confirmations)
+	if err != nil {
+		return nil, &TargetScanError{Address: *tx.To(), Err: err}
+	}
+	if status == "submitted" {
+		return nil, &TargetScanError{Address: *tx.To(), Err: ErrReceiptUncertain}
+	}
+	if receiptBlock != block.Hash().Hex() {
+		return nil, &TargetScanError{Address: *tx.To(), Err: ErrProviderDisagreement}
+	}
+	if status == "failed" {
+		return nil, nil
+	}
+	if status != "confirmed" {
+		return nil, &TargetScanError{Address: *tx.To(), Err: ErrReceiptUncertain}
+	}
+	return &NativeTransfer{Hash: tx.Hash().Hex(), Sender: sender.Hex(), AmountWei: tx.Value().String(), Nonce: tx.Nonce()}, nil
 }
 
 func agreeNativeBlock(a, b *types.Block, height uint64) error {

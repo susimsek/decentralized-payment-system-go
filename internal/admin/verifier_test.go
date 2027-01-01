@@ -90,6 +90,12 @@ func TestRejectTamperedOperatorRequests(t *testing.T) {
 		{"method", func(r *http.Request) { r.Method = http.MethodDelete }},
 		{"idempotency", func(r *http.Request) { r.Header.Set("Idempotency-Key", "different") }},
 		{"missing signature", func(r *http.Request) { r.Header.Del("Signature") }},
+		{"duplicate digest", func(r *http.Request) { r.Header.Add("Content-Digest", r.Header.Get("Content-Digest")) }},
+		{"duplicate idempotency key", func(r *http.Request) { r.Header.Add("Idempotency-Key", "duplicate") }},
+		{"malformed signature input", func(r *http.Request) { r.Header.Set("Signature-Input", "not a dictionary=") }},
+		{"malformed signature", func(r *http.Request) { r.Header.Set("Signature", "not a dictionary=") }},
+		{"signature is not bytes", func(r *http.Request) { r.Header.Set("Signature", "sig1=1") }},
+		{"signature length", func(r *http.Request) { r.Header.Set("Signature", "sig1=:YQ==:") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &memoryReplays{hashes: make(map[[32]byte]bool)}

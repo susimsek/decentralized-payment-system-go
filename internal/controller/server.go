@@ -185,6 +185,189 @@ type PaymentResponse struct {
 	UpdatedAt                  time.Time `json:"updatedAt" format:"date-time"`
 }
 
+func (s *Server) requireOperator(c fiber.Ctx) error {
+	if !isOperatorPath(c.Path()) {
+		return c.Next()
+	}
+	if s.operatorVerifier == nil || s.operator == nil {
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	}
+	req, err := http.NewRequestWithContext(c.Context(), c.Method(), "https://internal.invalid"+c.OriginalURL(), bytes.NewReader(c.Body()))
+	if err != nil {
+		return writeProblem(c, signatureProblem(admin.ErrInvalidSignature))
+	}
+	for k, v := range c.Request().Header.All() {
+		req.Header.Add(string(k), string(v))
+	}
+	err = s.operatorVerifier.Verify(c.Context(), req)
+	if errors.Is(err, admin.ErrInvalidSignature) || errors.Is(err, admin.ErrReplayed) {
+		return writeProblem(c, signatureProblem(err))
+	}
+	if err != nil {
+		diagnostic.Log(c.Context(), slog.Default(), "operator authentication failed", diagnostic.Wrap("postgresql", "verify operator replay", err))
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	}
+	if s.idempotency == nil && len(c.Request().Header.PeekAll(idempotencyHeader)) != 0 {
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	}
+	return c.Next()
+}
+
+func finishAuthAdmission(c fiber.Ctx, failed bool) {
+	if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
+		admission.finish(c.Context(), failed)
+	}
+}
+
+func (s *Server) validateMerchantKey(c fiber.Ctx, provided string) (bool, error) {
+	if s.auth == nil {
+		return false, errors.New("authentication unavailable")
+	}
+	principal, err := s.auth.Authenticate(c.Context(), provided)
+	if errors.Is(err, tenancy.ErrInvalidCredential) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	c.SetContext(tenancy.WithPrincipal(c.Context(), principal))
+	finishAuthAdmission(c, false)
+	return true, nil
+}
+
+func (s *Server) merchantAuthError(c fiber.Ctx, err error) error {
+	code := "API_KEY_INVALID"
+	switch {
+	case errors.Is(err, tenancy.ErrExpiredCredential):
+		code = "API_KEY_EXPIRED"
+	case errors.Is(err, keyauth.ErrMissingOrMalformedAPIKey):
+		parts := strings.Fields(c.Get(fiber.HeaderAuthorization))
+		if len(parts) < 2 || !strings.EqualFold(parts[0], "Bearer") {
+			code = "API_KEY_MISSING"
+		}
+	case errors.Is(err, tenancy.ErrLiveModeDisabled):
+		finishAuthAdmission(c, false)
+		problem := newProblem(http.StatusForbidden, "")
+		problem.Code = "TESTMODE_CHARGES_ONLY"
+		return writeProblem(c, problem)
+	case errors.Is(err, tenancy.ErrAuthenticationOverloaded):
+		finishAuthAdmission(c, false)
+		c.Set(retryAfterHeader, "1")
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	case err != nil:
+		finishAuthAdmission(c, false)
+		diagnostic.Log(c.Context(), slog.Default(), "authentication failed", diagnostic.Wrap("postgresql", "authenticate API key", err))
+		return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	}
+	finishAuthAdmission(c, c.Context().Err() == nil)
+	problem := newProblem(http.StatusUnauthorized, "")
+	problem.Code = code
+	return writeProblem(c, problem)
+}
+
+func (s *Server) merchantAdmission(limits *rateLimiter, merchantAuth fiber.Handler) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if isOperatorPath(c.Path()) {
+			return c.Next()
+		}
+		ip := sourceIPBucket(c.IP())
+		reservation, retry := limits.reserveIP(ip)
+		if retry > 0 {
+			return writeRateLimit(c, retry)
+		}
+		admission := &authAdmission{limiter: limits, reservation: reservation}
+		if s.sharedAuthLimiter != nil {
+			ctx, cancel := context.WithTimeout(c.Context(), time.Second)
+			reservationID, allowed, err := s.sharedAuthLimiter.ReserveIP(ctx, ip, s.rateLimits.AuthFailuresPerMinute)
+			cancel()
+			if err != nil {
+				admission.finish(c.Context(), false)
+				diagnostic.Log(c.Context(), slog.Default(), "shared authentication limiter unavailable", diagnostic.Wrap("postgresql", "reserve authentication slot", err))
+				c.Set(retryAfterHeader, "1")
+				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+			}
+			if !allowed {
+				admission.finish(c.Context(), false)
+				return writeRateLimit(c, 1)
+			}
+			if reservationID != uuid.Nil {
+				admission.shared, admission.ip, admission.reservationID = s.sharedAuthLimiter, ip, reservationID
+			}
+		}
+		c.Locals(authFailureKey{}, admission)
+		defer admission.finish(c.Context(), false)
+		return merchantAuth(c)
+	}
+}
+
+func requestPermission(c fiber.Ctx) string {
+	path, method := c.Path(), c.Method()
+	var resource string
+	switch {
+	case path == "/v1/payments" || strings.HasPrefix(path, "/v1/payments/"):
+		resource = "payments"
+	case path == "/v1/api_keys" || strings.HasPrefix(path, "/v1/api_keys/"):
+		resource = "api_keys"
+	case path == "/v1/treasuries" || strings.HasPrefix(path, "/v1/treasuries/"):
+		resource = "treasury"
+	default:
+		return ""
+	}
+	switch method {
+	case http.MethodGet:
+		return resource + ".read"
+	case http.MethodPost:
+		return resource + ".write"
+	case http.MethodDelete:
+		if resource == "api_keys" {
+			return resource + ".write"
+		}
+	}
+	return ""
+}
+
+func (s *Server) merchantAuthorization(limits *rateLimiter) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if isOperatorPath(c.Path()) {
+			return c.Next()
+		}
+		principal, err := tenancy.FromContext(c.Context())
+		if err != nil {
+			return writeProblem(c, newProblem(http.StatusUnauthorized, ""))
+		}
+		if retry := limits.allowAccount(principal.Scope); retry > 0 {
+			return writeRateLimit(c, retry)
+		}
+		if s.sharedAccountLimiter != nil {
+			limit := s.rateLimits.TestPerSecond
+			if principal.Scope.LiveMode {
+				limit = s.rateLimits.LivePerSecond
+			}
+			ctx, cancel := context.WithTimeout(c.Context(), time.Second)
+			allowed, err := s.sharedAccountLimiter.AllowAccount(ctx, principal.Scope, limit, s.rateLimits.TestGlobalPerSecond)
+			cancel()
+			if err != nil {
+				diagnostic.Log(c.Context(), slog.Default(), "shared rate limiter unavailable", diagnostic.Wrap("postgresql", "check shared rate limit", err))
+				c.Set(retryAfterHeader, "1")
+				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+			}
+			if !allowed {
+				return writeRateLimit(c, 1)
+			}
+		}
+		if c.Endpoint() == nil {
+			return writeProblem(c, newProblem(http.StatusNotFound, ""))
+		}
+		permission := requestPermission(c)
+		if permission == "" || !principal.Allows(permission) {
+			problem := newProblem(http.StatusForbidden, "")
+			problem.Code = "PERMISSION_DENIED"
+			return writeProblem(c, problem)
+		}
+		return c.Next()
+	}
+}
+
 func (s *Server) Handler() *fiber.App {
 	huma.ValidateStrictCasing = true
 	limits := newRateLimiter(s.rateLimits)
@@ -231,185 +414,14 @@ func (s *Server) Handler() *fiber.App {
 		return c.Next()
 	})
 	app.Use("/v1", requestAdmission(256))
-	app.Use("/v1/admin", func(c fiber.Ctx) error {
-		if !isOperatorPath(c.Path()) {
-			return c.Next()
-		}
-		if s.operatorVerifier == nil || s.operator == nil {
-			return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-		}
-		req, err := http.NewRequestWithContext(c.Context(), c.Method(), "https://internal.invalid"+c.OriginalURL(), bytes.NewReader(c.Body()))
-		if err != nil {
-			return writeProblem(c, signatureProblem(admin.ErrInvalidSignature))
-		}
-		for k, v := range c.Request().Header.All() {
-			req.Header.Add(string(k), string(v))
-		}
-		err = s.operatorVerifier.Verify(c.Context(), req)
-		if errors.Is(err, admin.ErrInvalidSignature) || errors.Is(err, admin.ErrReplayed) {
-			return writeProblem(c, signatureProblem(err))
-		}
-		if err != nil {
-			diagnostic.Log(c.Context(), slog.Default(), "operator authentication failed", diagnostic.Wrap("postgresql", "verify operator replay", err))
-			return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-		}
-		if s.idempotency == nil && len(c.Request().Header.PeekAll(idempotencyHeader)) != 0 {
-			return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-		}
-		return c.Next()
-	})
+	app.Use("/v1/admin", s.requireOperator)
 	merchantAuth := keyauth.New(keyauth.Config{
-		Next: func(c fiber.Ctx) bool { return isOperatorPath(c.Path()) },
-		Validator: func(c fiber.Ctx, provided string) (bool, error) {
-			if s.auth == nil {
-				return false, errors.New("authentication unavailable")
-			}
-			principal, err := s.auth.Authenticate(c.Context(), provided)
-			if errors.Is(err, tenancy.ErrInvalidCredential) {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			c.SetContext(tenancy.WithPrincipal(c.Context(), principal))
-			if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-				admission.finish(c.Context(), false)
-			}
-			return true, nil
-		},
-		ErrorHandler: func(c fiber.Ctx, err error) error {
-			code := "API_KEY_INVALID"
-			switch {
-			case errors.Is(err, tenancy.ErrExpiredCredential):
-				code = "API_KEY_EXPIRED"
-			case errors.Is(err, keyauth.ErrMissingOrMalformedAPIKey):
-				parts := strings.Fields(c.Get(fiber.HeaderAuthorization))
-				if len(parts) < 2 || !strings.EqualFold(parts[0], "Bearer") {
-					code = "API_KEY_MISSING"
-				}
-			case errors.Is(err, tenancy.ErrLiveModeDisabled):
-				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(c.Context(), false)
-				}
-				problem := newProblem(http.StatusForbidden, "")
-				problem.Code = "TESTMODE_CHARGES_ONLY"
-				return writeProblem(c, problem)
-			case errors.Is(err, tenancy.ErrAuthenticationOverloaded):
-				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(c.Context(), false)
-				}
-				c.Set(retryAfterHeader, "1")
-				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-			case err != nil:
-				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(c.Context(), false)
-				}
-				diagnostic.Log(c.Context(), slog.Default(), "authentication failed", diagnostic.Wrap("postgresql", "authenticate API key", err))
-				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-			}
-			if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-				admission.finish(c.Context(), c.Context().Err() == nil)
-			}
-			problem := newProblem(http.StatusUnauthorized, "")
-			problem.Code = code
-			return writeProblem(c, problem)
-		},
+		Next:         func(c fiber.Ctx) bool { return isOperatorPath(c.Path()) },
+		Validator:    s.validateMerchantKey,
+		ErrorHandler: s.merchantAuthError,
 	})
-	app.Use("/v1", func(c fiber.Ctx) error {
-		if isOperatorPath(c.Path()) {
-			return c.Next()
-		}
-		ip := sourceIPBucket(c.IP())
-		reservation, retry := limits.reserveIP(ip)
-		if retry > 0 {
-			return writeRateLimit(c, retry)
-		}
-		admission := &authAdmission{limiter: limits, reservation: reservation}
-		if s.sharedAuthLimiter != nil {
-			ctx, cancel := context.WithTimeout(c.Context(), time.Second)
-			reservationID, allowed, err := s.sharedAuthLimiter.ReserveIP(ctx, ip, s.rateLimits.AuthFailuresPerMinute)
-			cancel()
-			if err != nil {
-				admission.finish(c.Context(), false)
-				diagnostic.Log(c.Context(), slog.Default(), "shared authentication limiter unavailable", diagnostic.Wrap("postgresql", "reserve authentication slot", err))
-				c.Set(retryAfterHeader, "1")
-				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-			}
-			if !allowed {
-				admission.finish(c.Context(), false)
-				return writeRateLimit(c, 1)
-			}
-			if reservationID != uuid.Nil {
-				admission.shared, admission.ip, admission.reservationID = s.sharedAuthLimiter, ip, reservationID
-			}
-		}
-		c.Locals(authFailureKey{}, admission)
-		defer admission.finish(c.Context(), false)
-		return merchantAuth(c)
-	})
-	app.Use("/v1", func(c fiber.Ctx) error {
-		if isOperatorPath(c.Path()) {
-			return c.Next()
-		}
-		principal, err := tenancy.FromContext(c.Context())
-		if err != nil {
-			return writeProblem(c, newProblem(http.StatusUnauthorized, ""))
-		}
-		if retry := limits.allowAccount(principal.Scope); retry > 0 {
-			return writeRateLimit(c, retry)
-		}
-		if s.sharedAccountLimiter != nil {
-			limit := s.rateLimits.TestPerSecond
-			if principal.Scope.LiveMode {
-				limit = s.rateLimits.LivePerSecond
-			}
-			ctx, cancel := context.WithTimeout(c.Context(), time.Second)
-			allowed, err := s.sharedAccountLimiter.AllowAccount(ctx, principal.Scope, limit, s.rateLimits.TestGlobalPerSecond)
-			cancel()
-			if err != nil {
-				diagnostic.Log(c.Context(), slog.Default(), "shared rate limiter unavailable", diagnostic.Wrap("postgresql", "check shared rate limit", err))
-				c.Set(retryAfterHeader, "1")
-				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-			}
-			if !allowed {
-				return writeRateLimit(c, 1)
-			}
-		}
-		if c.Endpoint() == nil {
-			return writeProblem(c, newProblem(http.StatusNotFound, ""))
-		}
-		permission := ""
-		if c.Path() == "/v1/payments" || strings.HasPrefix(c.Path(), "/v1/payments/") {
-			if c.Method() == http.MethodGet {
-				permission = "payments.read"
-			}
-			if c.Method() == http.MethodPost {
-				permission = "payments.write"
-			}
-		}
-		if c.Path() == "/v1/api_keys" || strings.HasPrefix(c.Path(), "/v1/api_keys/") {
-			if c.Method() == http.MethodGet {
-				permission = "api_keys.read"
-			}
-			if c.Method() == http.MethodPost || c.Method() == http.MethodDelete {
-				permission = "api_keys.write"
-			}
-		}
-		if c.Path() == "/v1/treasuries" || strings.HasPrefix(c.Path(), "/v1/treasuries/") {
-			if c.Method() == http.MethodGet {
-				permission = "treasury.read"
-			}
-			if c.Method() == http.MethodPost {
-				permission = "treasury.write"
-			}
-		}
-		if permission == "" || !principal.Allows(permission) {
-			problem := newProblem(http.StatusForbidden, "")
-			problem.Code = "PERMISSION_DENIED"
-			return writeProblem(c, problem)
-		}
-		return c.Next()
-	})
+	app.Use("/v1", s.merchantAdmission(limits, merchantAuth))
+	app.Use("/v1", s.merchantAuthorization(limits))
 	if s.idempotency != nil {
 		app.Use("/v1", s.idempotencyMiddleware)
 	}

@@ -96,16 +96,8 @@ func (v *Verifier) verifySignatures(ctx context.Context, signed *http.Request, v
 		if !ok || !validInput(input, fields, v.keyID) {
 			continue
 		}
-		member, ok = signatures.Get(label)
-		if !ok {
-			continue
-		}
-		item, ok := member.(httpsfv.Item)
-		if !ok || (item.Params != nil && len(item.Params.Names()) != 0) {
-			continue
-		}
-		signature, ok := item.Value.([]byte)
-		if !ok || len(signature) != ed25519.SignatureSize {
+		signature := signatureValue(signatures, label)
+		if signature == nil {
 			continue
 		}
 		if err := httpsign.VerifyRequest(label, *verifier, signed); err != nil {
@@ -123,15 +115,28 @@ func (v *Verifier) verifySignatures(ctx context.Context, signed *http.Request, v
 	return ErrInvalidSignature
 }
 
+func signatureValue(signatures *httpsfv.Dictionary, label string) []byte {
+	member, ok := signatures.Get(label)
+	if !ok {
+		return nil
+	}
+	item, ok := member.(httpsfv.Item)
+	if !ok || (item.Params != nil && len(item.Params.Names()) != 0) {
+		return nil
+	}
+	signature, ok := item.Value.([]byte)
+	if !ok || len(signature) != ed25519.SignatureSize {
+		return nil
+	}
+	return signature
+}
+
 func validInput(input httpsfv.InnerList, fields []string, keyID string) bool {
 	if len(input.Items) != len(fields) || input.Params == nil {
 		return false
 	}
-	for i, item := range input.Items {
-		name, ok := item.Value.(string)
-		if !ok || name != fields[i] || (item.Params != nil && len(item.Params.Names()) != 0) {
-			return false
-		}
+	if !inputFieldsMatch(input, fields) {
+		return false
 	}
 	kid, ok := input.Params.Get("keyid")
 	if !ok || kid != keyID {
@@ -151,6 +156,16 @@ func validInput(input httpsfv.InnerList, fields []string, keyID string) bool {
 	}
 	if algorithm, ok := input.Params.Get("alg"); ok && algorithm != "ed25519" {
 		return false
+	}
+	return true
+}
+
+func inputFieldsMatch(input httpsfv.InnerList, fields []string) bool {
+	for i, item := range input.Items {
+		name, ok := item.Value.(string)
+		if !ok || name != fields[i] || (item.Params != nil && len(item.Params.Names()) != 0) {
+			return false
+		}
 	}
 	return true
 }

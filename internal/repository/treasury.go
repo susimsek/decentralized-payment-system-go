@@ -116,24 +116,8 @@ func (r *Treasuries) AcceptTreasury(ctx context.Context, expected entity.Treasur
 		if err := lockAccount(tx, p); err != nil {
 			return err
 		}
-		var challenge entity.TreasuryChallenge
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND account_id = ? AND livemode = ? AND chain_id = ? AND message = ? AND address = ?", expected.ID, p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, expected.Message, expected.Address).Take(&challenge).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return treasury.ErrChallengeInvalid
-		}
+		challenge, err := loadChallengeForAcceptance(tx, p, expected)
 		if err != nil {
-			return err
-		}
-		if challenge.ConsumedAt != nil {
-			return treasury.ErrChallengeUsed
-		}
-		// Read the database clock after acquiring the row lock so waiting on a
-		// concurrent request cannot extend the challenge's validity.
-		var checkedAt time.Time
-		if err := tx.Raw("SELECT clock_timestamp()").Row().Scan(&checkedAt); err != nil {
-			return err
-		}
-		if err := challengeState(challenge, checkedAt); err != nil {
 			return err
 		}
 		ok, err := checkpointMatches(tx, expected.ChainID, anchor, true)
@@ -191,6 +175,30 @@ func (r *Treasuries) AcceptTreasury(ctx context.Context, expected entity.Treasur
 		return treasury.View{}, err
 	}
 	return view, nil
+}
+
+func loadChallengeForAcceptance(tx *gorm.DB, p tenancy.Principal, expected entity.TreasuryChallenge) (entity.TreasuryChallenge, error) {
+	var challenge entity.TreasuryChallenge
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND account_id = ? AND livemode = ? AND chain_id = ? AND message = ? AND address = ?", expected.ID, p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, expected.Message, expected.Address).Take(&challenge).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return entity.TreasuryChallenge{}, treasury.ErrChallengeInvalid
+	}
+	if err != nil {
+		return entity.TreasuryChallenge{}, err
+	}
+	if challenge.ConsumedAt != nil {
+		return entity.TreasuryChallenge{}, treasury.ErrChallengeUsed
+	}
+	// Read the database clock after acquiring the row lock so waiting on a
+	// concurrent request cannot extend the challenge's validity.
+	var checkedAt time.Time
+	if err := tx.Raw("SELECT clock_timestamp()").Row().Scan(&checkedAt); err != nil {
+		return entity.TreasuryChallenge{}, err
+	}
+	if err := challengeState(challenge, checkedAt); err != nil {
+		return entity.TreasuryChallenge{}, err
+	}
+	return challenge, nil
 }
 
 func ensureNoPendingTreasury(tx *gorm.DB, scope tenancy.Scope, chainID uint64) error {

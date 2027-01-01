@@ -79,23 +79,32 @@ func ParseKey(key string) (KeyFormat, error) {
 	for _, kind := range []KeyKind{SecretKey, RestrictedKey} {
 		for _, live := range []bool{false, true} {
 			format := KeyFormat{Kind: kind, LiveMode: live}
-			prefix, _ := keyPrefix(format)
-			if !strings.HasPrefix(key, prefix) || len(key) != len(prefix)+49 {
-				continue
-			}
-			for _, c := range key[len(prefix):] {
-				if !strings.ContainsRune(alphabet, c) {
-					return KeyFormat{}, ErrInvalidKey
+			if matched, err := parseKeyFormat(key, format); matched {
+				if err != nil {
+					return KeyFormat{}, err
 				}
+				return format, nil
 			}
-			body := key[:len(key)-6]
-			if subtle.ConstantTimeCompare([]byte(checksum(body)), []byte(key[len(key)-6:])) != 1 {
-				return KeyFormat{}, ErrInvalidKey
-			}
-			return format, nil
 		}
 	}
 	return KeyFormat{}, ErrInvalidKey
+}
+
+func parseKeyFormat(key string, format KeyFormat) (bool, error) {
+	prefix, _ := keyPrefix(format)
+	if !strings.HasPrefix(key, prefix) || len(key) != len(prefix)+49 {
+		return false, nil
+	}
+	for _, c := range key[len(prefix):] {
+		if !strings.ContainsRune(alphabet, c) {
+			return true, ErrInvalidKey
+		}
+	}
+	body := key[:len(key)-6]
+	if subtle.ConstantTimeCompare([]byte(checksum(body)), []byte(key[len(key)-6:])) != 1 {
+		return true, ErrInvalidKey
+	}
+	return true, nil
 }
 
 func KeyHash(key string) [32]byte { return sha256.Sum256([]byte(key)) }

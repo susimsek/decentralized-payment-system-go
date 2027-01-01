@@ -107,6 +107,10 @@ func verifyForwarderAt(ctx context.Context, p verifiedProvider, cfg ForwarderCon
 			return fmt.Errorf("contract address mismatch: %w", ErrInvalidForwarder)
 		}
 	}
+	return verifyPredictedForwarder(ctx, p, cfg, treasury, predicted, block)
+}
+
+func verifyPredictedForwarder(ctx context.Context, p verifiedProvider, cfg ForwarderConfig, treasury, predicted common.Address, block common.Hash) error {
 	code, err := p.codeAt(ctx, predicted, &block)
 	if err != nil {
 		return err
