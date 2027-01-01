@@ -37,6 +37,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const (
+	retryAfterHeader   = "Retry-After"
+	invalidUUIDMessage = "must be a valid UUID"
+)
+
 type authFailureKey struct{}
 
 type DependencyProbe func(context.Context) error
@@ -208,8 +213,8 @@ func (s *Server) Handler() *fiber.App {
 	})
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		if c.Response().StatusCode() == http.StatusServiceUnavailable && c.GetRespHeader("Retry-After") == "" {
-			c.Set("Retry-After", "1")
+		if c.Response().StatusCode() == http.StatusServiceUnavailable && c.GetRespHeader(retryAfterHeader) == "" {
+			c.Set(retryAfterHeader, "1")
 		}
 		return err
 	})
@@ -268,7 +273,7 @@ func (s *Server) Handler() *fiber.App {
 			}
 			c.SetContext(tenancy.WithPrincipal(c.Context(), principal))
 			if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-				admission.finish(false)
+				admission.finish(c.Context(), false)
 			}
 			return true, nil
 		},
@@ -284,26 +289,26 @@ func (s *Server) Handler() *fiber.App {
 				}
 			case errors.Is(err, tenancy.ErrLiveModeDisabled):
 				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(false)
+					admission.finish(c.Context(), false)
 				}
 				problem := newProblem(http.StatusForbidden, "")
 				problem.Code = "TESTMODE_CHARGES_ONLY"
 				return writeProblem(c, problem)
 			case errors.Is(err, tenancy.ErrAuthenticationOverloaded):
 				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(false)
+					admission.finish(c.Context(), false)
 				}
-				c.Set("Retry-After", "1")
+				c.Set(retryAfterHeader, "1")
 				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
 			case err != nil:
 				if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-					admission.finish(false)
+					admission.finish(c.Context(), false)
 				}
 				diagnostic.Log(c.Context(), slog.Default(), "authentication failed", diagnostic.Wrap("postgresql", "authenticate API key", err))
 				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
 			}
 			if admission, ok := c.Locals(authFailureKey{}).(*authAdmission); ok {
-				admission.finish(c.Context().Err() == nil)
+				admission.finish(c.Context(), c.Context().Err() == nil)
 			}
 			problem := newProblem(http.StatusUnauthorized, "")
 			problem.Code = code
@@ -325,21 +330,21 @@ func (s *Server) Handler() *fiber.App {
 			reservationID, allowed, err := s.sharedAuthLimiter.ReserveIP(ctx, ip, s.rateLimits.AuthFailuresPerMinute)
 			cancel()
 			if err != nil {
-				admission.finish(false)
+				admission.finish(c.Context(), false)
 				diagnostic.Log(c.Context(), slog.Default(), "shared authentication limiter unavailable", diagnostic.Wrap("postgresql", "reserve authentication slot", err))
-				c.Set("Retry-After", "1")
+				c.Set(retryAfterHeader, "1")
 				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
 			}
 			if !allowed {
-				admission.finish(false)
+				admission.finish(c.Context(), false)
 				return writeRateLimit(c, 1)
 			}
 			if reservationID != uuid.Nil {
-				admission.shared, admission.ctx, admission.ip, admission.reservationID = s.sharedAuthLimiter, c.Context(), ip, reservationID
+				admission.shared, admission.ip, admission.reservationID = s.sharedAuthLimiter, ip, reservationID
 			}
 		}
 		c.Locals(authFailureKey{}, admission)
-		defer admission.finish(false)
+		defer admission.finish(c.Context(), false)
 		return merchantAuth(c)
 	})
 	app.Use("/v1", func(c fiber.Ctx) error {
@@ -363,7 +368,7 @@ func (s *Server) Handler() *fiber.App {
 			cancel()
 			if err != nil {
 				diagnostic.Log(c.Context(), slog.Default(), "shared rate limiter unavailable", diagnostic.Wrap("postgresql", "check shared rate limit", err))
-				c.Set("Retry-After", "1")
+				c.Set(retryAfterHeader, "1")
 				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
 			}
 			if !allowed {
@@ -511,7 +516,7 @@ func (s *Server) submit(ctx context.Context, input *SubmitInput) (*PaymentOutput
 	}
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: invalidUUIDMessage})
 	}
 	payment, err := payments.Submit(ctx, id, input.Body.TransactionHash)
 	if err != nil {
@@ -527,7 +532,7 @@ func (s *Server) submitDiscoveryHint(ctx context.Context, input *DiscoveryHintIn
 	}
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: invalidUUIDMessage})
 	}
 	if err := payments.SubmitDiscoveryHint(ctx, id, input.Body.TransactionHash); err != nil {
 		return nil, mapError(ctx, err)
@@ -544,7 +549,7 @@ func (s *Server) get(ctx context.Context, input *PaymentIDInput) (*PaymentOutput
 	}
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: invalidUUIDMessage})
 	}
 	payment, err := payments.Get(ctx, id)
 	if err != nil {
@@ -560,7 +565,7 @@ func (s *Server) suggestReplacement(ctx context.Context, input *SubmitInput) (*P
 	}
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
-		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: "must be a valid UUID"})
+		return nil, mapError(ctx, &service.FieldError{Field: "id", Message: invalidUUIDMessage})
 	}
 	payment, err := payments.SuggestReplacement(ctx, id, input.Body.TransactionHash)
 	if err != nil {

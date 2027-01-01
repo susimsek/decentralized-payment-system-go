@@ -17,7 +17,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const keyScope = "account_id = ? AND livemode = ?"
+const accountModeScope = "account_id = ? AND livemode = ?"
 
 func keyPrincipal(ctx context.Context) (tenancy.Principal, error) {
 	p, err := tenancy.FromContext(ctx)
@@ -65,14 +65,14 @@ func (r *Credentials) ListKeys(ctx context.Context, limit int, after, before *uu
 	if limit < 1 || limit > 100 || (after != nil && before != nil) {
 		return tenancy.KeyPage{}, tenancy.ErrInvalidCursor
 	}
-	query := r.db.WithContext(ctx).Omit("key_hash").Where(keyScope, p.Scope.AccountID, p.Scope.LiveMode)
+	query := r.db.WithContext(ctx).Omit("key_hash").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode)
 	cursor := after
 	if before != nil {
 		cursor = before
 	}
 	if cursor != nil {
 		var anchor entity.APIKey
-		err := r.db.WithContext(ctx).Select("id", "created_at").Where(keyScope, p.Scope.AccountID, p.Scope.LiveMode).First(&anchor, "id = ?", *cursor).Error
+		err := r.db.WithContext(ctx).Select("id", "created_at").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&anchor, idCondition, *cursor).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return tenancy.KeyPage{}, tenancy.ErrInvalidCursor
 		}
@@ -119,7 +119,7 @@ func (r *Credentials) GetKey(ctx context.Context, id uuid.UUID) (tenancy.KeyView
 		return tenancy.KeyView{}, err
 	}
 	var row entity.APIKey
-	err = r.db.WithContext(ctx).Omit("key_hash").Where(keyScope, p.Scope.AccountID, p.Scope.LiveMode).First(&row, "id = ?", id).Error
+	err = r.db.WithContext(ctx).Omit("key_hash").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&row, idCondition, id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return tenancy.KeyView{}, tenancy.ErrKeyNotFound
 	}
@@ -131,7 +131,7 @@ func (r *Credentials) GetKey(ctx context.Context, id uuid.UUID) (tenancy.KeyView
 
 func lockActiveAccount(tx *gorm.DB, p tenancy.Principal) error {
 	var account entity.Account
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&account, "id = ?", p.Scope.AccountID).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&account, idCondition, p.Scope.AccountID).Error; err != nil {
 		return err
 	}
 	if !account.Active || (p.Scope.LiveMode && !account.LiveEnabled) {
@@ -235,7 +235,7 @@ func (r *Credentials) RollKey(ctx context.Context, id uuid.UUID, seconds int64) 
 			return err
 		}
 		var old entity.APIKey
-		err := tx.Where(keyScope, p.Scope.AccountID, p.Scope.LiveMode).First(&old, "id = ?", id).Error
+		err := tx.Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&old, idCondition, id).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return tenancy.ErrKeyNotFound
 		}
@@ -292,7 +292,7 @@ func (r *Credentials) RevokeKey(ctx context.Context, id uuid.UUID) error {
 			return err
 		}
 		var key entity.APIKey
-		err := tx.Where(keyScope, p.Scope.AccountID, p.Scope.LiveMode).First(&key, "id = ?", id).Error
+		err := tx.Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&key, idCondition, id).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return tenancy.ErrKeyNotFound
 		}
@@ -304,7 +304,7 @@ func (r *Credentials) RevokeKey(ctx context.Context, id uuid.UUID) error {
 		}
 		if key.Kind == string(tenancy.SecretKey) && key.ExpiresAt == nil {
 			var count int64
-			if err := tx.Model(&entity.APIKey{}).Where(keyScope+" AND kind = ? AND revoked_at IS NULL AND expires_at IS NULL", p.Scope.AccountID, p.Scope.LiveMode, string(tenancy.SecretKey)).Count(&count).Error; err != nil {
+			if err := tx.Model(&entity.APIKey{}).Where(accountModeScope+" AND kind = ? AND revoked_at IS NULL AND expires_at IS NULL", p.Scope.AccountID, p.Scope.LiveMode, string(tenancy.SecretKey)).Count(&count).Error; err != nil {
 				return err
 			}
 			if count <= 1 {

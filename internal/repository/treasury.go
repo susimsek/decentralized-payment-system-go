@@ -18,6 +18,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const (
+	treasuryStatusScope = "account_id = ? AND livemode = ? AND chain_id = ? AND status = ?"
+	treasuryScope       = "account_id = ? AND livemode = ? AND chain_id = ?"
+)
+
 type Treasuries struct{ db *gorm.DB }
 
 func NewTreasuries(db *gorm.DB) *Treasuries { return &Treasuries{db: db} }
@@ -146,7 +151,7 @@ func (r *Treasuries) AcceptTreasury(ctx context.Context, expected entity.Treasur
 			return err
 		}
 		var active entity.Treasury
-		activeErr := tx.Where("account_id = ? AND livemode = ? AND chain_id = ? AND status = ?", p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, "active").Take(&active).Error
+		activeErr := tx.Where(treasuryStatusScope, p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, "active").Take(&active).Error
 		if activeErr != nil && !errors.Is(activeErr, gorm.ErrRecordNotFound) {
 			return activeErr
 		}
@@ -190,7 +195,7 @@ func (r *Treasuries) AcceptTreasury(ctx context.Context, expected entity.Treasur
 
 func ensureNoPendingTreasury(tx *gorm.DB, scope tenancy.Scope, chainID uint64) error {
 	var pending entity.Treasury
-	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("account_id = ? AND livemode = ? AND chain_id = ? AND status = ?", scope.AccountID, scope.LiveMode, chainID, "pending").Find(&pending)
+	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(treasuryStatusScope, scope.AccountID, scope.LiveMode, chainID, "pending").Find(&pending)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -210,7 +215,7 @@ func activateDueTreasury(tx *gorm.DB, scope tenancy.Scope, chainID uint64) error
 		return nil
 	}
 	var previous entity.Treasury
-	result = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("account_id = ? AND livemode = ? AND chain_id = ? AND status = ?", scope.AccountID, scope.LiveMode, chainID, "active").Find(&previous)
+	result = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(treasuryStatusScope, scope.AccountID, scope.LiveMode, chainID, "active").Find(&previous)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -242,7 +247,7 @@ func (r *Treasuries) GetTreasury(ctx context.Context, chainID uint64, id uuid.UU
 			return err
 		}
 		var row entity.Treasury
-		err := tx.Where("account_id = ? AND livemode = ? AND chain_id = ?", p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&row, "id = ?", id).Error
+		err := tx.Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&row, idCondition, id).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return treasury.ErrNotFound
 		}
@@ -272,7 +277,7 @@ func (r *Treasuries) CancelTreasury(ctx context.Context, chainID uint64, id uuid
 			return err
 		}
 		var row entity.Treasury
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("account_id = ? AND livemode = ? AND chain_id = ?", p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&row, "id = ?", id).Error
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&row, idCondition, id).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return treasury.ErrNotFound
 		}
@@ -341,14 +346,14 @@ func (r *Treasuries) ListTreasuries(ctx context.Context, chainID uint64, limit i
 		if err := activateDueTreasury(tx, p.Scope, chainID); err != nil {
 			return err
 		}
-		query := tx.Where("account_id = ? AND livemode = ? AND chain_id = ?", p.Scope.AccountID, p.Scope.LiveMode, chainID)
+		query := tx.Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID)
 		cursor := after
 		if before != nil {
 			cursor = before
 		}
 		if cursor != nil {
 			var anchor entity.Treasury
-			err := tx.Select("id", "created_at").Where("account_id = ? AND livemode = ? AND chain_id = ?", p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&anchor, "id = ?", *cursor).Error
+			err := tx.Select("id", "created_at").Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&anchor, idCondition, *cursor).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return treasury.ErrInvalidPage
 			}

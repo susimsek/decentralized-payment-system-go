@@ -23,7 +23,7 @@ type Payments struct {
 	chainID  uint64
 }
 
-const paymentIDCondition = "id = ?"
+const idCondition = "id = ?"
 
 var ErrPaymentExpired = errors.New("payment intent expired")
 
@@ -106,7 +106,7 @@ func (r *Payments) Get(ctx context.Context, id uuid.UUID) (entity.Payment, error
 	if err != nil {
 		return payment, err
 	}
-	err = r.db.WithContext(ctx).Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, paymentIDCondition, id).Error
+	err = r.db.WithContext(ctx).Where(accountModeScope, principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, idCondition, id).Error
 	return payment, err
 }
 
@@ -116,7 +116,7 @@ func (r *Payments) ByIdempotencyKey(ctx context.Context, key string) (entity.Pay
 	if err != nil {
 		return payment, err
 	}
-	err = r.db.WithContext(ctx).Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, "idempotency_key = ?", key).Error
+	err = r.db.WithContext(ctx).Where(accountModeScope, principal.Scope.AccountID, principal.Scope.LiveMode).First(&payment, "idempotency_key = ?", key).Error
 	return payment, err
 }
 
@@ -152,7 +152,7 @@ func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash st
 		return err
 	}
 	var payment entity.Payment
-	if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+	if err := tx.Where(accountModeScope, principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, id).Error; err != nil {
 		return err
 	}
 	if payment.Status == entity.PaymentSubmitted && payment.TransactionHash != nil && *payment.TransactionHash == txHash {
@@ -180,7 +180,7 @@ func attachTransaction(ctx context.Context, tx *gorm.DB, id uuid.UUID, txHash st
 	}
 	if idempotency.FromContext(ctx) != nil {
 		var updated entity.Payment
-		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).First(&updated, paymentIDCondition, id).Error; err != nil {
+		if err := tx.Where(accountModeScope, principal.Scope.AccountID, principal.Scope.LiveMode).First(&updated, idCondition, id).Error; err != nil {
 			return err
 		}
 		payment = updated
@@ -204,7 +204,7 @@ func (r *Payments) SetChainState(ctx context.Context, expected entity.Payment, s
 			return err
 		}
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, expected.ID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, expected.ID).Error; err != nil {
 			return err
 		}
 		if !sameReconciliationSnapshot(payment, expected) {

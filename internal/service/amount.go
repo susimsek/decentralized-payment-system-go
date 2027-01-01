@@ -14,13 +14,8 @@ func AmountWeiValidationCode(value string) string {
 	if negative {
 		digits = value[1:]
 	}
-	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
+	if !validAmountDigits(digits) {
 		return "INVALID_VALUE"
-	}
-	for _, digit := range digits {
-		if digit < '0' || digit > '9' {
-			return "INVALID_VALUE"
-		}
 	}
 	if negative && digits == "0" {
 		return "INVALID_VALUE"
@@ -32,4 +27,16 @@ func AmountWeiValidationCode(value string) string {
 		return "AMOUNT_TOO_LARGE"
 	}
 	return ""
+}
+
+func validAmountDigits(digits string) bool {
+	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
+		return false
+	}
+	for _, digit := range digits {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }

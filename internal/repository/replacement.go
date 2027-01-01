@@ -53,7 +53,7 @@ func (r *Payments) SetReplacementCandidate(ctx context.Context, id uuid.UUID, ha
 		if err := lockIdempotency(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, id).Error; err != nil {
 			return err
 		}
 		if payment.Status != entity.PaymentSubmitted || payment.TransactionHash == nil || payment.TransactionNonce == nil || *payment.TransactionHash == hash {
@@ -87,7 +87,7 @@ func (r *Payments) ResolveReplacement(ctx context.Context, expected entity.Payme
 			return err
 		}
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, expected.ID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, expected.ID).Error; err != nil {
 			return err
 		}
 		if !sameReconciliationSnapshot(payment, expected) || payment.Status != entity.PaymentSubmitted || payment.ReplacementHash == nil {

@@ -91,19 +91,18 @@ type authAdmission struct {
 	reservation   *authReservation
 	finished      bool
 	shared        SharedAuthLimiter
-	ctx           context.Context
 	ip            string
 	reservationID uuid.UUID
 }
 
-func (a *authAdmission) finish(failed bool) {
+func (a *authAdmission) finish(parent context.Context, failed bool) {
 	if a == nil || a.finished {
 		return
 	}
 	a.finished = true
 	a.limiter.finishIP(a.reservation, failed)
 	if a.shared != nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(a.ctx), time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 		defer cancel()
 		_ = a.shared.FinishIP(ctx, a.ip, a.limiter.limits.AuthFailuresPerMinute, a.reservationID, failed)
 	}

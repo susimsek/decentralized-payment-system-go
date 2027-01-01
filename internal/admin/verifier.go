@@ -86,6 +86,10 @@ func (v *Verifier) Verify(ctx context.Context, request *http.Request) error {
 	if err != nil {
 		return fmt.Errorf("configure operator verification: %w", err)
 	}
+	return v.verifySignatures(ctx, signed, verifier, inputs, signatures, fields)
+}
+
+func (v *Verifier) verifySignatures(ctx context.Context, signed *http.Request, verifier *httpsign.Verifier, inputs, signatures *httpsfv.Dictionary, fields []string) error {
 	for _, label := range inputs.Names() {
 		member, _ := inputs.Get(label)
 		input, ok := member.(httpsfv.InnerList)

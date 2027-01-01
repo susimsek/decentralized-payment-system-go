@@ -184,15 +184,33 @@ func violationForError(err error) Violation {
 		}
 	}
 	code := validationCode(messageText)
-	if field == "amountWei" && code == "INVALID_VALUE" {
-		if amount, ok := value.(string); ok {
-			if amountCode := service.AmountWeiValidationCode(amount); amountCode != "" {
-				code = amountCode
-			}
-		}
-	}
+	code = amountValidationCode(field, code, value)
 	key := validationMessageKey(code, field)
 	return Violation{Field: field, Code: code, Message: message.Text("en", key), messageKey: key}
+}
+
+func amountValidationCode(field, code string, value any) string {
+	if field != "amountWei" || code != "INVALID_VALUE" {
+		return code
+	}
+	if amount, ok := value.(string); ok {
+		if amountCode := service.AmountWeiValidationCode(amount); amountCode != "" {
+			return amountCode
+		}
+	}
+	return code
+}
+
+func duplicateViolation(violations []Violation, candidate Violation) bool {
+	if candidate.Field != "amountWei" {
+		return false
+	}
+	for _, previous := range violations {
+		if previous.Field == candidate.Field && previous.Code == candidate.Code {
+			return true
+		}
+	}
+	return false
 }
 
 func init() {
@@ -206,16 +224,7 @@ func init() {
 				continue
 			}
 			violation := violationForError(err)
-			duplicate := false
-			if violation.Field == "amountWei" {
-				for _, previous := range problem.Violations {
-					if previous.Field == violation.Field && previous.Code == violation.Code {
-						duplicate = true
-						break
-					}
-				}
-			}
-			if !duplicate {
+			if !duplicateViolation(problem.Violations, violation) {
 				problem.Violations = append(problem.Violations, violation)
 			}
 		}

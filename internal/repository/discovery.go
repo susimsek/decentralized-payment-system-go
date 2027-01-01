@@ -63,7 +63,7 @@ func (r *Payments) SetDiscoveryHint(ctx context.Context, id uuid.UUID, hash stri
 		if err := lockIdempotency(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, id).Error; err != nil {
+		if err := tx.Where("account_id = ? AND livemode = ?", principal.Scope.AccountID, principal.Scope.LiveMode).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, id).Error; err != nil {
 			return err
 		}
 		if payment.DepositAddress == nil || payment.DiscoveryNextBlock == nil {
@@ -129,7 +129,7 @@ func (r *Payments) ApplyDiscovery(ctx context.Context, expected entity.Payment, 
 			return err
 		}
 		var payment entity.Payment
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, paymentIDCondition, expected.ID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&payment, idCondition, expected.ID).Error; err != nil {
 			return err
 		}
 		if !sameDiscoverySnapshot(payment, expected) {

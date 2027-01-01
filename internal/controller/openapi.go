@@ -8,6 +8,13 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/message"
 )
 
+const (
+	problemMediaType        = "application/problem+json"
+	problemTypeBlank        = "about:blank"
+	problemExampleTimestamp = "2026-12-10T18:30:00Z"
+	problemMessagePrefix    = "error."
+)
+
 var commonProblemResponses = map[string]struct {
 	name, description string
 	status            int
@@ -53,16 +60,16 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 		if !ok || len(response.Headers) != 0 || len(response.Links) != 0 || len(response.Extensions) != 0 {
 			continue
 		}
-		if response.Description != http.StatusText(common.status) || len(response.Content) != 1 || !isStandardProblemMedia(response.Content["application/problem+json"]) {
+		if response.Description != http.StatusText(common.status) || len(response.Content) != 1 || !isStandardProblemMedia(response.Content[problemMediaType]) {
 			continue
 		}
 		// Share only Huma's standard generated response; keep custom responses intact.
 		if _, exists := openapi.Components.Responses[common.name]; !exists {
 			shared := &huma.Response{Description: common.description, Content: response.Content}
 			if code == "401" {
-				media := *response.Content["application/problem+json"]
+				media := *response.Content[problemMediaType]
 				media.Examples = authenticationExamples()
-				shared.Content = map[string]*huma.MediaType{"application/problem+json": &media}
+				shared.Content = map[string]*huma.MediaType{problemMediaType: &media}
 			}
 			addRequestIDHeader(shared)
 			openapi.Components.Responses[common.name] = shared
@@ -121,7 +128,7 @@ func isStandardProblemMedia(media *huma.MediaType) bool {
 
 func addValidationExample(response *huma.Response, operationID string) {
 	field := validationExampleFields[operationID]
-	media := response.Content["application/problem+json"]
+	media := response.Content[problemMediaType]
 	if field == "" || media == nil || media.Example != nil || len(media.Examples) != 0 {
 		return
 	}
@@ -133,9 +140,9 @@ func addValidationExample(response *huma.Response, operationID string) {
 		"validationError": {
 			Summary: "Validation error.",
 			Value: map[string]any{
-				"type": "about:blank", "title": message.Text("en", "error.VALIDATION_ERROR.title"),
+				"type": problemTypeBlank, "title": message.Text("en", "error.VALIDATION_ERROR.title"),
 				"status": http.StatusUnprocessableEntity, "detail": message.Text("en", "error.VALIDATION_ERROR.detail"),
-				"code": "VALIDATION_ERROR", "timestamp": "2026-12-10T18:30:00Z",
+				"code": "VALIDATION_ERROR", "timestamp": problemExampleTimestamp,
 				"violations": []map[string]string{{"field": field, "code": code, "message": message.Text("en", validationMessageKey(code, field))}},
 			},
 		},
@@ -144,9 +151,9 @@ func addValidationExample(response *huma.Response, operationID string) {
 		media.Examples["amountTooLarge"] = &huma.Example{
 			Summary: "Amount exceeds uint256 maximum.",
 			Value: map[string]any{
-				"type": "about:blank", "title": message.Text("en", "error.VALIDATION_ERROR.title"),
+				"type": problemTypeBlank, "title": message.Text("en", "error.VALIDATION_ERROR.title"),
 				"status": http.StatusUnprocessableEntity, "detail": message.Text("en", "error.VALIDATION_ERROR.detail"),
-				"code": "VALIDATION_ERROR", "timestamp": "2026-12-10T18:30:00Z",
+				"code": "VALIDATION_ERROR", "timestamp": problemExampleTimestamp,
 				"violations": []map[string]string{{"field": "amountWei", "code": "AMOUNT_TOO_LARGE", "message": message.Text("en", "validation.payment.amountTooLarge")}},
 			},
 		}
@@ -156,9 +163,9 @@ func addValidationExample(response *huma.Response, operationID string) {
 func authenticationExamples() map[string]*huma.Example {
 	examples := make(map[string]*huma.Example, 6)
 	for _, code := range []string{"API_KEY_MISSING", "API_KEY_INVALID", "API_KEY_EXPIRED", "SIGNATURE_INVALID", "SIGNATURE_REPLAYED", "UNAUTHORIZED"} {
-		examples[code] = &huma.Example{Summary: message.Text("en", "error."+code+".title"), Value: map[string]any{
-			"type": "about:blank", "title": message.Text("en", "error."+code+".title"), "status": http.StatusUnauthorized,
-			"detail": message.Text("en", "error."+code+".detail"), "code": code, "timestamp": "2026-12-10T18:30:00Z",
+		examples[code] = &huma.Example{Summary: message.Text("en", problemMessagePrefix+code+".title"), Value: map[string]any{
+			"type": problemTypeBlank, "title": message.Text("en", problemMessagePrefix+code+".title"), "status": http.StatusUnauthorized,
+			"detail": message.Text("en", problemMessagePrefix+code+".detail"), "code": code, "timestamp": problemExampleTimestamp,
 		}}
 	}
 	return examples
@@ -172,7 +179,7 @@ func addPermissionDeniedExample(response *huma.Response, operation *huma.Operati
 			break
 		}
 	}
-	media := response.Content["application/problem+json"]
+	media := response.Content[problemMediaType]
 	if !merchant || response.Description != http.StatusText(http.StatusForbidden) || !isStandardProblemMedia(media) {
 		return
 	}
@@ -180,16 +187,16 @@ func addPermissionDeniedExample(response *huma.Response, operation *huma.Operati
 	media.Examples = map[string]*huma.Example{"permissionDenied": {
 		Summary: message.Text("en", "error.PERMISSION_DENIED.title"),
 		Value: map[string]any{
-			"type": "about:blank", "title": message.Text("en", "error.PERMISSION_DENIED.title"),
+			"type": problemTypeBlank, "title": message.Text("en", "error.PERMISSION_DENIED.title"),
 			"status": http.StatusForbidden, "detail": message.Text("en", "error.PERMISSION_DENIED.detail"),
-			"code": "PERMISSION_DENIED", "timestamp": "2026-12-10T18:30:00Z",
+			"code": "PERMISSION_DENIED", "timestamp": problemExampleTimestamp,
 		},
 	}, "testmodeChargesOnly": {
 		Summary: message.Text("en", "error.TESTMODE_CHARGES_ONLY.title"),
 		Value: map[string]any{
-			"type": "about:blank", "title": message.Text("en", "error.TESTMODE_CHARGES_ONLY.title"),
+			"type": problemTypeBlank, "title": message.Text("en", "error.TESTMODE_CHARGES_ONLY.title"),
 			"status": http.StatusForbidden, "detail": message.Text("en", "error.TESTMODE_CHARGES_ONLY.detail"),
-			"code": "TESTMODE_CHARGES_ONLY", "timestamp": "2026-12-10T18:30:00Z",
+			"code": "TESTMODE_CHARGES_ONLY", "timestamp": problemExampleTimestamp,
 		},
 	}}
 }
@@ -210,11 +217,11 @@ func addRateLimitResponse(openapi *huma.OpenAPI, operation *huma.Operation) {
 	}
 	if _, exists := openapi.Components.Responses["RateLimit"]; !exists {
 		response := &huma.Response{Description: "Request limit exceeded (RATE_LIMIT); retry after the indicated number of seconds.",
-			Content: map[string]*huma.MediaType{"application/problem+json": {
+			Content: map[string]*huma.MediaType{problemMediaType: {
 				Schema: &huma.Schema{Ref: "#/components/schemas/Problem"},
-				Example: map[string]any{"type": "about:blank", "status": http.StatusTooManyRequests,
+				Example: map[string]any{"type": problemTypeBlank, "status": http.StatusTooManyRequests,
 					"title": message.Text("en", "error.RATE_LIMIT.title"), "detail": message.Text("en", "error.RATE_LIMIT.detail"),
-					"code": "RATE_LIMIT", "timestamp": "2026-12-10T18:30:00Z"},
+					"code": "RATE_LIMIT", "timestamp": problemExampleTimestamp},
 			}},
 			Headers: map[string]*huma.Param{"Retry-After": {Description: "Seconds to wait before retrying.", Schema: &huma.Schema{Type: "integer"}}},
 		}

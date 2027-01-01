@@ -12,6 +12,8 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/tenancy"
 )
 
+const apiKeysTag = "API keys"
+
 type createKeyInput struct {
 	IdempotencyKey string `header:"Idempotency-Key"`
 	Body           struct {
@@ -42,11 +44,11 @@ type keyDeleteOutput struct{}
 
 func (s *Server) registerKeyOperations(api huma.API) {
 	security := []map[string][]string{{"bearerAuth": {}}}
-	huma.Register(api, huma.Operation{OperationID: "listAPIKeys", Method: http.MethodGet, Path: "/v1/api_keys", Summary: "List account API keys", Tags: []string{"API keys"}, Security: security, Errors: []int{401, 403, 503}}, s.listKeys)
-	huma.Register(api, huma.Operation{OperationID: "getAPIKey", Method: http.MethodGet, Path: "/v1/api_keys/{id}", Summary: "Get an account API key", Tags: []string{"API keys"}, Security: security, Errors: []int{401, 403, 404, 422, 503}}, s.getKey)
-	huma.Register(api, huma.Operation{OperationID: "createAPIKey", Method: http.MethodPost, Path: "/v1/api_keys", Summary: "Create an account API key", Description: "The secret is shown once; an idempotent replay omits it.", Tags: []string{"API keys"}, Security: security, Errors: []int{400, 401, 403, 409, 422, 503}}, s.createKey)
-	huma.Register(api, huma.Operation{OperationID: "rollAPIKey", Method: http.MethodPost, Path: "/v1/api_keys/{id}/roll", Summary: "Rotate an account API key", Description: "The new secret is shown once; an idempotent replay omits it. A revoked or already rotated key returns API_KEY_INACTIVE.", Tags: []string{"API keys"}, Security: security, Errors: []int{400, 401, 403, 404, 409, 422, 503}}, s.rollKey)
-	huma.Register(api, huma.Operation{OperationID: "revokeAPIKey", Method: http.MethodDelete, Path: "/v1/api_keys/{id}", Summary: "Revoke an account API key", Description: "Revoking the last non-expiring secret key returns LAST_API_KEY.", DefaultStatus: http.StatusNoContent, Tags: []string{"API keys"}, Security: security, Errors: []int{400, 401, 403, 404, 422, 503}}, s.revokeKey)
+	huma.Register(api, huma.Operation{OperationID: "listAPIKeys", Method: http.MethodGet, Path: "/v1/api_keys", Summary: "List account API keys", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 503}}, s.listKeys)
+	huma.Register(api, huma.Operation{OperationID: "getAPIKey", Method: http.MethodGet, Path: "/v1/api_keys/{id}", Summary: "Get an account API key", Tags: []string{apiKeysTag}, Security: security, Errors: []int{401, 403, 404, 422, 503}}, s.getKey)
+	huma.Register(api, huma.Operation{OperationID: "createAPIKey", Method: http.MethodPost, Path: "/v1/api_keys", Summary: "Create an account API key", Description: "The secret is shown once; an idempotent replay omits it.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 409, 422, 503}}, s.createKey)
+	huma.Register(api, huma.Operation{OperationID: "rollAPIKey", Method: http.MethodPost, Path: "/v1/api_keys/{id}/roll", Summary: "Rotate an account API key", Description: "The new secret is shown once; an idempotent replay omits it. A revoked or already rotated key returns API_KEY_INACTIVE.", Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 404, 409, 422, 503}}, s.rollKey)
+	huma.Register(api, huma.Operation{OperationID: "revokeAPIKey", Method: http.MethodDelete, Path: "/v1/api_keys/{id}", Summary: "Revoke an account API key", Description: "Revoking the last non-expiring secret key returns LAST_API_KEY.", DefaultStatus: http.StatusNoContent, Tags: []string{apiKeysTag}, Security: security, Errors: []int{400, 401, 403, 404, 422, 503}}, s.revokeKey)
 }
 
 func (s *Server) listKeys(ctx context.Context, input *keyListInput) (*keyListOutput, error) {
