@@ -66,25 +66,9 @@ func (r *Credentials) ListKeys(ctx context.Context, limit int, after, before *uu
 	if limit < 1 || limit > 100 || (after != nil && before != nil) {
 		return tenancy.KeyPage{}, tenancy.ErrInvalidCursor
 	}
-	query := r.db.WithContext(ctx).Omit("key_hash").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode)
-	cursor := after
-	if before != nil {
-		cursor = before
-	}
-	if cursor != nil {
-		var anchor entity.APIKey
-		err := r.db.WithContext(ctx).Select("id", "created_at").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&anchor, idCondition, *cursor).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return tenancy.KeyPage{}, tenancy.ErrInvalidCursor
-		}
-		if err != nil {
-			return tenancy.KeyPage{}, err
-		}
-		if before != nil {
-			query = query.Where("(created_at, id) > (?, ?)", anchor.CreatedAt, anchor.ID)
-		} else {
-			query = query.Where("(created_at, id) < (?, ?)", anchor.CreatedAt, anchor.ID)
-		}
+	query, err := r.keyPageQuery(ctx, p, after, before)
+	if err != nil {
+		return tenancy.KeyPage{}, err
 	}
 	var rows []entity.APIKey
 	order := "created_at DESC, id DESC"
@@ -110,6 +94,30 @@ func (r *Credentials) ListKeys(ctx context.Context, limit int, after, before *uu
 		out.Data = append(out.Data, view)
 	}
 	return out, nil
+}
+
+func (r *Credentials) keyPageQuery(ctx context.Context, p tenancy.Principal, after, before *uuid.UUID) (*gorm.DB, error) {
+	query := r.db.WithContext(ctx).Omit("key_hash").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode)
+	cursor := after
+	if before != nil {
+		cursor = before
+	}
+	if cursor != nil {
+		var anchor entity.APIKey
+		err := r.db.WithContext(ctx).Select("id", "created_at").Where(accountModeScope, p.Scope.AccountID, p.Scope.LiveMode).First(&anchor, idCondition, *cursor).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, tenancy.ErrInvalidCursor
+		}
+		if err != nil {
+			return nil, err
+		}
+		if before != nil {
+			query = query.Where("(created_at, id) > (?, ?)", anchor.CreatedAt, anchor.ID)
+		} else {
+			query = query.Where("(created_at, id) < (?, ?)", anchor.CreatedAt, anchor.ID)
+		}
+	}
+	return query, nil
 }
 
 func (r *Credentials) GetKey(ctx context.Context, id uuid.UUID) (tenancy.KeyView, error) {

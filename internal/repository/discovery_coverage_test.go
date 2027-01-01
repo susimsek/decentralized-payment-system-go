@@ -64,98 +64,115 @@ func TestDiscoveryRepositoryRejectsInvalidEvidence(t *testing.T) {
 	}
 }
 
+type discoveryTransitionCase struct {
+	name                            string
+	matched, expired, stale, frozen bool
+}
+
 func TestDiscoveryRepositoryCommitsCursorAndTransitions(t *testing.T) {
-	for _, tc := range []struct {
-		name                            string
-		matched, expired, stale, frozen bool
-	}{
+	for _, tc := range []discoveryTransitionCase{
 		{name: "advance cursor"}, {name: "confirm matching transfer", matched: true}, {name: "expire after finalized coverage", expired: true}, {name: "fence stale payment", stale: true}, {name: "fence frozen checkpoint", frozen: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, mock := mockRepository(t)
-			payment, obs := discoveryRepositoryFixture()
-			if tc.matched {
-				obs.TransactionHash = "0x" + strings.Repeat("a", 64)
-				obs.TransactionNonce = 9
-				obs.Transfers = []entity.DiscoveredTransfer{{TransactionHash: obs.TransactionHash, Sender: payment.PayerAddress, AmountWei: payment.AmountWei, Nonce: 9}}
-			}
-			if tc.expired {
-				obs.BlockTime = payment.ExpiresAt.Add(time.Second)
-			}
-			mock.ExpectBegin()
-			if tc.frozen {
-				mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WithArgs(testAnchor.ChainID, 1).WillReturnRows(sqlmock.NewRows([]string{"chain_id", "block_number", "block_hash", "revision", "initialized", "frozen"}).AddRow(testAnchor.ChainID, testAnchor.Height, testAnchor.Hash.Hex(), testAnchor.Revision, true, true))
-			} else {
-				expectCheckpointGuard(mock)
-				current := payment
-				if tc.stale {
-					current.ReconciliationVersion++
-				}
-				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 .*FOR UPDATE`).WithArgs(payment.ID, 1).WillReturnRows(discoveryPaymentRows(current))
-				if !tc.stale {
-					if tc.matched {
-						expectEarlierDeposits(mock, payment.ID, false)
-						mock.ExpectExec(`INSERT INTO "payment_deposits"`).WillReturnResult(sqlmock.NewResult(0, 1))
-						mock.ExpectExec(`DELETE FROM payment_discovery_hints`).WithArgs(payment.ID, obs.TransactionHash).WillReturnResult(sqlmock.NewResult(0, 1))
-						mock.ExpectExec(`INSERT INTO "payment_transaction_hashes"`).WithArgs(obs.TransactionHash, payment.ID).WillReturnResult(sqlmock.NewResult(0, 1))
-					}
-					mock.ExpectExec(`UPDATE "payments" SET .*`).WillReturnResult(sqlmock.NewResult(0, 1))
-					if tc.matched || tc.expired {
-						to, reason := entity.PaymentConfirmed, "deposit_discovered"
-						if tc.expired {
-							to, reason = entity.PaymentExpired, "deposit_window_expired"
-						}
-						mock.ExpectQuery(`INSERT INTO "payment_events"`).WithArgs(payment.ID, entity.PaymentPending, to, reason, sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-					}
-				}
-			}
-			mock.ExpectCommit()
-			applied, err := repo.ApplyDiscovery(context.Background(), payment, obs)
-			if err != nil || applied != (!tc.stale && !tc.frozen) {
-				t.Fatalf("applied %v error %v", applied, err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertDiscoveryTransition(t, tc)
 		})
 	}
+}
+
+func assertDiscoveryTransition(t *testing.T, tc discoveryTransitionCase) {
+	t.Helper()
+	repo, mock := mockRepository(t)
+	payment, obs := discoveryRepositoryFixture()
+	if tc.matched {
+		obs.TransactionHash = "0x" + strings.Repeat("a", 64)
+		obs.TransactionNonce = 9
+		obs.Transfers = []entity.DiscoveredTransfer{{TransactionHash: obs.TransactionHash, Sender: payment.PayerAddress, AmountWei: payment.AmountWei, Nonce: 9}}
+	}
+	if tc.expired {
+		obs.BlockTime = payment.ExpiresAt.Add(time.Second)
+	}
+	expectDiscoveryTransition(mock, tc, payment, obs)
+	applied, err := repo.ApplyDiscovery(context.Background(), payment, obs)
+	if err != nil || applied != (!tc.stale && !tc.frozen) {
+		t.Fatalf("applied %v error %v", applied, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectDiscoveryTransition(mock sqlmock.Sqlmock, tc discoveryTransitionCase, payment entity.Payment, obs entity.DiscoveryResult) {
+	mock.ExpectBegin()
+	if tc.frozen {
+		mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WithArgs(testAnchor.ChainID, 1).WillReturnRows(sqlmock.NewRows([]string{"chain_id", "block_number", "block_hash", "revision", "initialized", "frozen"}).AddRow(testAnchor.ChainID, testAnchor.Height, testAnchor.Hash.Hex(), testAnchor.Revision, true, true))
+		mock.ExpectCommit()
+		return
+	}
+	expectCheckpointGuard(mock)
+	current := payment
+	if tc.stale {
+		current.ReconciliationVersion++
+	}
+	mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 .*FOR UPDATE`).WithArgs(payment.ID, 1).WillReturnRows(discoveryPaymentRows(current))
+	if !tc.stale {
+		if tc.matched {
+			expectEarlierDeposits(mock, payment.ID, false)
+			mock.ExpectExec(`INSERT INTO "payment_deposits"`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`DELETE FROM payment_discovery_hints`).WithArgs(payment.ID, obs.TransactionHash).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`INSERT INTO "payment_transaction_hashes"`).WithArgs(obs.TransactionHash, payment.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		mock.ExpectExec(`UPDATE "payments" SET .*`).WillReturnResult(sqlmock.NewResult(0, 1))
+		if tc.matched || tc.expired {
+			to, reason := entity.PaymentConfirmed, "deposit_discovered"
+			if tc.expired {
+				to, reason = entity.PaymentExpired, "deposit_window_expired"
+			}
+			mock.ExpectQuery(`INSERT INTO "payment_events"`).WithArgs(payment.ID, entity.PaymentPending, to, reason, sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+		}
+	}
+	mock.ExpectCommit()
 }
 
 func TestDiscoveryRepositoryRollsBackOnClaimOrEventFailure(t *testing.T) {
 	for _, name := range []string{"checkpoint read", "hash claim", "event write"} {
 		t.Run(name, func(t *testing.T) {
-			repo, mock := mockRepository(t)
-			payment, obs := discoveryRepositoryFixture()
-			obs.TransactionHash = "0x" + strings.Repeat("a", 64)
-			obs.Transfers = []entity.DiscoveredTransfer{{TransactionHash: obs.TransactionHash, Sender: payment.PayerAddress, AmountWei: payment.AmountWei}}
-			fault := errors.New("database failure")
-			mock.ExpectBegin()
-			if name == "checkpoint read" {
-				mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" .*FOR SHARE`).WillReturnError(fault)
-			} else {
-				expectCheckpointGuard(mock)
-				mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 .*FOR UPDATE`).WithArgs(payment.ID, 1).WillReturnRows(discoveryPaymentRows(payment))
-				expectEarlierDeposits(mock, payment.ID, false)
-				mock.ExpectExec(`INSERT INTO "payment_deposits"`).WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectExec(`DELETE FROM payment_discovery_hints`).WithArgs(payment.ID, obs.TransactionHash).WillReturnResult(sqlmock.NewResult(0, 1))
-				claim := mock.ExpectExec(`INSERT INTO "payment_transaction_hashes"`).WithArgs(obs.TransactionHash, payment.ID)
-				if name == "hash claim" {
-					claim.WillReturnError(fault)
-				} else {
-					claim.WillReturnResult(sqlmock.NewResult(0, 1))
-					mock.ExpectExec(`UPDATE "payments" SET .*`).WillReturnResult(sqlmock.NewResult(0, 1))
-					mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(fault)
-				}
-			}
-			mock.ExpectRollback()
-			applied, err := repo.ApplyDiscovery(context.Background(), payment, obs)
-			if applied || !errors.Is(err, fault) {
-				t.Fatalf("applied %v error %v", applied, err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertDiscoveryRollback(t, name)
 		})
+	}
+}
+
+func assertDiscoveryRollback(t *testing.T, name string) {
+	t.Helper()
+	repo, mock := mockRepository(t)
+	payment, obs := discoveryRepositoryFixture()
+	obs.TransactionHash = "0x" + strings.Repeat("a", 64)
+	obs.Transfers = []entity.DiscoveredTransfer{{TransactionHash: obs.TransactionHash, Sender: payment.PayerAddress, AmountWei: payment.AmountWei}}
+	fault := errors.New("database failure")
+	mock.ExpectBegin()
+	if name == "checkpoint read" {
+		mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" .*FOR SHARE`).WillReturnError(fault)
+	} else {
+		expectCheckpointGuard(mock)
+		mock.ExpectQuery(`SELECT .* FROM "payments" WHERE id = \$1 .*FOR UPDATE`).WithArgs(payment.ID, 1).WillReturnRows(discoveryPaymentRows(payment))
+		expectEarlierDeposits(mock, payment.ID, false)
+		mock.ExpectExec(`INSERT INTO "payment_deposits"`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`DELETE FROM payment_discovery_hints`).WithArgs(payment.ID, obs.TransactionHash).WillReturnResult(sqlmock.NewResult(0, 1))
+		claim := mock.ExpectExec(`INSERT INTO "payment_transaction_hashes"`).WithArgs(obs.TransactionHash, payment.ID)
+		if name == "hash claim" {
+			claim.WillReturnError(fault)
+		} else {
+			claim.WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`UPDATE "payments" SET .*`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`INSERT INTO "payment_events"`).WillReturnError(fault)
+		}
+	}
+	mock.ExpectRollback()
+	applied, err := repo.ApplyDiscovery(context.Background(), payment, obs)
+	if applied || !errors.Is(err, fault) {
+		t.Fatalf("applied %v error %v", applied, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -175,41 +192,48 @@ func TestDiscoveryCreationFencesCheckpoint(t *testing.T) {
 	}
 }
 
+type discoveryDeferCase struct {
+	name          string
+	missingCursor bool
+	failure       bool
+}
+
 func TestDiscoveryDeferPreservesCursorAndVersionFence(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		missingCursor bool
-		failure       bool
-	}{
+	for _, tc := range []discoveryDeferCase{
 		{name: "retry rotates payment"},
 		{name: "no cursor is a no-op", missingCursor: true},
 		{name: "database error propagates", failure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, mock := mockRepository(t)
-			payment, _ := discoveryRepositoryFixture()
-			fault := errors.New("database unavailable")
-			if tc.missingCursor {
-				payment.DiscoveryNextBlock = nil
-			} else {
-				mock.ExpectBegin()
-				update := mock.ExpectExec(`UPDATE "payments" SET .* WHERE id = \$1 AND status = \$2 AND discovery_next_block = \$3 AND reconciliation_version = \$4`).WithArgs(payment.ID, entity.PaymentPending, *payment.DiscoveryNextBlock, payment.ReconciliationVersion)
-				if tc.failure {
-					update.WillReturnError(fault)
-					mock.ExpectRollback()
-				} else {
-					update.WillReturnResult(sqlmock.NewResult(0, 1))
-					mock.ExpectCommit()
-				}
-			}
-			err := repo.DeferDiscovery(context.Background(), payment)
-			if tc.failure != errors.Is(err, fault) {
-				t.Fatalf("defer error = %v", err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertDiscoveryDefer(t, tc)
 		})
+	}
+}
+
+func assertDiscoveryDefer(t *testing.T, tc discoveryDeferCase) {
+	t.Helper()
+	repo, mock := mockRepository(t)
+	payment, _ := discoveryRepositoryFixture()
+	fault := errors.New("database unavailable")
+	if tc.missingCursor {
+		payment.DiscoveryNextBlock = nil
+	} else {
+		mock.ExpectBegin()
+		update := mock.ExpectExec(`UPDATE "payments" SET .* WHERE id = \$1 AND status = \$2 AND discovery_next_block = \$3 AND reconciliation_version = \$4`).WithArgs(payment.ID, entity.PaymentPending, *payment.DiscoveryNextBlock, payment.ReconciliationVersion)
+		if tc.failure {
+			update.WillReturnError(fault)
+			mock.ExpectRollback()
+		} else {
+			update.WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+		}
+	}
+	err := repo.DeferDiscovery(context.Background(), payment)
+	if tc.failure != errors.Is(err, fault) {
+		t.Fatalf("defer error = %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

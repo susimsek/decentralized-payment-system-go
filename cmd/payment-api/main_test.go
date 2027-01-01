@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -292,5 +294,67 @@ func TestLiveChainStartupFailureClosesTestChain(t *testing.T) {
 	}
 	if err := runWith(deps); err == nil || !strings.Contains(err.Error(), "live unavailable") || !client.closed {
 		t.Fatalf("error=%v closed=%v", err, client.closed)
+	}
+}
+
+func TestReadinessChecksDatabaseAndBothChains(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		dbErr, primaryErr, liveErr error
+		want                       int
+	}{
+		{name: "ready", want: http.StatusOK},
+		{name: "database unavailable", dbErr: errors.New("database down"), want: http.StatusServiceUnavailable},
+		{name: "primary unavailable", primaryErr: errors.New("primary down"), want: http.StatusServiceUnavailable},
+		{name: "live unavailable", liveErr: errors.New("live down"), want: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertReadiness(t, tc.dbErr, tc.primaryErr, tc.liveErr, tc.want) })
+	}
+}
+
+func assertReadiness(t *testing.T, dbErr, primaryErr, liveErr error, want int) {
+	t.Helper()
+	settings := startupSettings()
+	settings.EVMLiveChainID = 1
+	deps, restore := testDependencies(t, settings)
+	defer restore()
+	deps.openDatabase = func(config.Settings) (*gorm.DB, *sql.DB, error) {
+		db, sqlDB, mock := mockedDatabase(t)
+		mock.ExpectPing()
+		mock.ExpectPing().WillReturnError(dbErr)
+		return db, sqlDB, nil
+	}
+	clients := []*startupChain{{readyErr: primaryErr}, {readyErr: liveErr}}
+	index := 0
+	deps.dialChain = func(context.Context, config.Settings, *gorm.DB) (applicationChain, error) {
+		client := clients[index]
+		index++
+		return client, nil
+	}
+	var cancel context.CancelFunc
+	deps.signalContext = func(parent context.Context) (context.Context, func()) {
+		ctx, stop := context.WithCancel(parent)
+		cancel = stop
+		return ctx, stop
+	}
+	result := make(chan error, 1)
+	deps.listen = func(app *fiber.App, _ string) error {
+		res, err := app.Test(httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode != want {
+				err = fmt.Errorf("readiness status = %d, want %d", res.StatusCode, want)
+			}
+		}
+		result <- err
+		cancel()
+		return http.ErrServerClosed
+	}
+	deps.shutdown = func(*fiber.App, context.Context) error { return nil }
+	if err := runWith(deps); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
 	}
 }

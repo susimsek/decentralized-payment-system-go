@@ -306,22 +306,7 @@ func TestKeyManagementErrorPaths(t *testing.T) {
 	})
 	for _, revoked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("roll revoked=%v", revoked), func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			mock.ExpectBegin()
-			expectKeyAdminLock(mock, principal.Scope.AccountID)
-			rows := sqlmock.NewRows([]string{"id", "account_id", "kind", "permissions", "revoked_at"})
-			if revoked {
-				rows.AddRow(id, principal.Scope.AccountID, "secret", []byte(`[]`), time.Now())
-			}
-			mock.ExpectQuery(`SELECT .* FROM "api_keys" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3`).WillReturnRows(rows)
-			mock.ExpectRollback()
-			want := tenancy.ErrKeyNotFound
-			if revoked {
-				want = tenancy.ErrKeyInactive
-			}
-			if _, err := NewCredentials(payments.db).RollKey(ctx, id, 0); !errors.Is(err, want) {
-				t.Fatalf("roll = %v", err)
-			}
+			assertRollInactiveKey(t, ctx, principal, id, revoked)
 		})
 	}
 	t.Run("revoked admin", func(t *testing.T) {
@@ -334,6 +319,26 @@ func TestKeyManagementErrorPaths(t *testing.T) {
 			t.Fatalf("admin = %v", err)
 		}
 	})
+}
+
+func assertRollInactiveKey(t *testing.T, ctx context.Context, principal tenancy.Principal, id uuid.UUID, revoked bool) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	mock.ExpectBegin()
+	expectKeyAdminLock(mock, principal.Scope.AccountID)
+	rows := sqlmock.NewRows([]string{"id", "account_id", "kind", "permissions", "revoked_at"})
+	if revoked {
+		rows.AddRow(id, principal.Scope.AccountID, "secret", []byte(`[]`), time.Now())
+	}
+	mock.ExpectQuery(`SELECT .* FROM "api_keys" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3`).WillReturnRows(rows)
+	mock.ExpectRollback()
+	want := tenancy.ErrKeyNotFound
+	if revoked {
+		want = tenancy.ErrKeyInactive
+	}
+	if _, err := NewCredentials(payments.db).RollKey(ctx, id, 0); !errors.Is(err, want) {
+		t.Fatalf("roll = %v", err)
+	}
 }
 
 func TestCreateKeyAuditFailureRollsBackWithoutSecret(t *testing.T) {

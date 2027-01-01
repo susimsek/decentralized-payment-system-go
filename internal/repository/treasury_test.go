@@ -298,39 +298,44 @@ func TestTreasuryCancellationRejectsNonpendingOrForeign(t *testing.T) {
 func TestListTreasuriesSupportsBothCursorDirections(t *testing.T) {
 	for _, before := range []bool{false, true} {
 		t.Run(map[bool]string{true: "before", false: "after"}[before], func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			p := treasuryTestPrincipal(false)
-			ctx := tenancy.WithPrincipal(context.Background(), p)
-			anchor := uuid.New()
-			first, second := uuid.New(), uuid.New()
-			now := time.Now()
-			mock.ExpectBegin()
-			mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(p.Scope.AccountID, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(p.Scope.AccountID, true))
-			mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
-			mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE \(account_id = \$1 AND livemode = \$2 AND chain_id = \$3\) AND id = \$4`).WithArgs(p.Scope.AccountID, false, uint64(31337), anchor, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(anchor, now))
-			mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .* ORDER BY .* LIMIT`).WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(first, "active").AddRow(second, "active"))
-			mock.ExpectCommit()
-			var after, end *uuid.UUID
-			if before {
-				end = &anchor
-			} else {
-				after = &anchor
-			}
-			page, err := NewTreasuries(payments.db).ListTreasuries(ctx, 31337, 10, after, end, "active")
-			if err != nil || len(page.Data) != 2 {
-				t.Fatalf("page %#v: %v", page, err)
-			}
-			want := first
-			if before {
-				want = second
-			}
-			if page.Data[0].ID != want {
-				t.Fatalf("wrong page order %#v", page.Data)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertTreasuryCursorDirection(t, before)
 		})
+	}
+}
+
+func assertTreasuryCursorDirection(t *testing.T, before bool) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	p := treasuryTestPrincipal(false)
+	ctx := tenancy.WithPrincipal(context.Background(), p)
+	anchor := uuid.New()
+	first, second := uuid.New(), uuid.New()
+	now := time.Now()
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(p.Scope.AccountID, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(p.Scope.AccountID, true))
+	mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE \(account_id = \$1 AND livemode = \$2 AND chain_id = \$3\) AND id = \$4`).WithArgs(p.Scope.AccountID, false, uint64(31337), anchor, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(anchor, now))
+	mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .* ORDER BY .* LIMIT`).WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(first, "active").AddRow(second, "active"))
+	mock.ExpectCommit()
+	var after, end *uuid.UUID
+	if before {
+		end = &anchor
+	} else {
+		after = &anchor
+	}
+	page, err := NewTreasuries(payments.db).ListTreasuries(ctx, 31337, 10, after, end, "active")
+	if err != nil || len(page.Data) != 2 {
+		t.Fatalf("page %#v: %v", page, err)
+	}
+	want := first
+	if before {
+		want = second
+	}
+	if page.Data[0].ID != want {
+		t.Fatalf("wrong page order %#v", page.Data)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -441,55 +446,64 @@ func TestTreasuryPersistenceFailuresDoNotCommit(t *testing.T) {
 func TestTreasuryAcceptDoesNotMutateOnDependencyFailure(t *testing.T) {
 	for _, stage := range []string{"claim_lost", "account_inactive", "challenge_query", "checkpoint_query", "due_query", "database_time", "active_query"} {
 		t.Run(stage, func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			p := treasuryTestPrincipal(false)
-			c := entity.TreasuryChallenge{ID: uuid.New(), AccountID: p.Scope.AccountID, ChainID: 31337, Message: "proof", Address: "0x1111111111111111111111111111111111111111", ExpiresAt: time.Now().Add(time.Minute)}
-			ctx := tenancy.WithPrincipal(context.Background(), p)
-			failure := errors.New("storage failure")
-			mock.ExpectBegin()
-			switch stage {
-			case "claim_lost":
-				claim := &idempotency.Claim{Key: "key", Owner: uuid.New()}
-				ctx = idempotency.WithClaim(ctx, claim)
-				mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
-				mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}))
-			case "account_inactive":
-				mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(p.Scope.AccountID, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(p.Scope.AccountID, false))
-			default:
-				expectKeyAdminLock(mock, p.Scope.AccountID)
-				if stage == "challenge_query" {
-					mock.ExpectQuery(`SELECT .* FROM "treasury_challenges" WHERE .*FOR UPDATE`).WillReturnError(failure)
-				} else {
-					expectTreasuryChallengeLock(mock, c)
-					if stage == "checkpoint_query" {
-						mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WillReturnError(failure)
-					} else {
-						anchor := checkpoint.State{ChainID: 31337, Height: 12, Revision: 2, Initialized: true, Hash: common.HexToHash("0x123")}
-						mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WithArgs(uint64(31337), 1).WillReturnRows(sqlmock.NewRows([]string{"chain_id", "block_number", "block_hash", "revision", "initialized", "frozen"}).AddRow(anchor.ChainID, anchor.Height, anchor.Hash.Hex(), anchor.Revision, true, false))
-						if stage == "due_query" {
-							mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnError(failure)
-						} else {
-							mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
-							if stage == "database_time" {
-								mock.ExpectQuery(`SELECT CURRENT_TIMESTAMP`).WillReturnError(failure)
-							} else {
-								mock.ExpectQuery(`SELECT CURRENT_TIMESTAMP`).WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(time.Now()))
-								mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*status = \$4 LIMIT`).WillReturnError(failure)
-							}
-						}
-					}
-				}
-			}
-			mock.ExpectRollback()
-			anchor := checkpoint.State{ChainID: 31337, Height: 12, Revision: 2, Initialized: true, Hash: common.HexToHash("0x123")}
-			if _, err := NewTreasuries(payments.db).AcceptTreasury(ctx, c, anchor); err == nil {
-				t.Fatal("failure accepted")
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertTreasuryDependencyFailure(t, stage)
 		})
 	}
+}
+
+func assertTreasuryDependencyFailure(t *testing.T, stage string) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	p := treasuryTestPrincipal(false)
+	c := entity.TreasuryChallenge{ID: uuid.New(), AccountID: p.Scope.AccountID, ChainID: 31337, Message: "proof", Address: "0x1111111111111111111111111111111111111111", ExpiresAt: time.Now().Add(time.Minute)}
+	ctx := tenancy.WithPrincipal(context.Background(), p)
+	failure := errors.New("storage failure")
+	mock.ExpectBegin()
+	switch stage {
+	case "claim_lost":
+		claim := &idempotency.Claim{Key: "key", Owner: uuid.New()}
+		ctx = idempotency.WithClaim(ctx, claim)
+		mock.ExpectExec(`SET LOCAL lock_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`SELECT "key" FROM "idempotency_keys".*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"key"}))
+	case "account_inactive":
+		mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(p.Scope.AccountID, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(p.Scope.AccountID, false))
+	default:
+		expectTreasuryDependencyFailure(mock, p, c, stage, failure)
+	}
+	mock.ExpectRollback()
+	anchor := checkpoint.State{ChainID: 31337, Height: 12, Revision: 2, Initialized: true, Hash: common.HexToHash("0x123")}
+	if _, err := NewTreasuries(payments.db).AcceptTreasury(ctx, c, anchor); err == nil {
+		t.Fatal("failure accepted")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectTreasuryDependencyFailure(mock sqlmock.Sqlmock, p tenancy.Principal, c entity.TreasuryChallenge, stage string, failure error) {
+	expectKeyAdminLock(mock, p.Scope.AccountID)
+	if stage == "challenge_query" {
+		mock.ExpectQuery(`SELECT .* FROM "treasury_challenges" WHERE .*FOR UPDATE`).WillReturnError(failure)
+		return
+	}
+	expectTreasuryChallengeLock(mock, c)
+	if stage == "checkpoint_query" {
+		mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WillReturnError(failure)
+		return
+	}
+	anchor := checkpoint.State{ChainID: 31337, Height: 12, Revision: 2, Initialized: true, Hash: common.HexToHash("0x123")}
+	mock.ExpectQuery(`SELECT .* FROM "chain_checkpoints" WHERE chain_id = \$1 .*FOR SHARE`).WithArgs(uint64(31337), 1).WillReturnRows(sqlmock.NewRows([]string{"chain_id", "block_number", "block_hash", "revision", "initialized", "frozen"}).AddRow(anchor.ChainID, anchor.Height, anchor.Hash.Hex(), anchor.Revision, true, false))
+	if stage == "due_query" {
+		mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnError(failure)
+		return
+	}
+	mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*effective_at <= CURRENT_TIMESTAMP.*FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	if stage == "database_time" {
+		mock.ExpectQuery(`SELECT CURRENT_TIMESTAMP`).WillReturnError(failure)
+		return
+	}
+	mock.ExpectQuery(`SELECT CURRENT_TIMESTAMP`).WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(time.Now()))
+	mock.ExpectQuery(`SELECT .* FROM "treasuries" WHERE .*status = \$4 LIMIT`).WillReturnError(failure)
 }
 
 func TestTreasuryClaimClearedWhenCommitFails(t *testing.T) {

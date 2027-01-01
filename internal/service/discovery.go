@@ -128,6 +128,10 @@ func (s *Payments) reconcileDiscovery(ctx context.Context) error {
 	if grouped, ok := s.chain.(groupedDiscoveryChain); ok {
 		return s.scanPaymentGroups(ctx, store, grouped, payments)
 	}
+	return s.scanIndividualPayments(ctx, store, client, payments)
+}
+
+func (s *Payments) scanIndividualPayments(ctx context.Context, store discoveryStore, client discoveryChain, payments []entity.Payment) error {
 	var errs []error
 	for _, payment := range payments {
 		// Bounded catch-up prevents a normal block cadence faster than the

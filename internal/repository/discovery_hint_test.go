@@ -3,56 +3,64 @@ package repository
 import (
 	"context"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
 	"gorm.io/gorm"
-	"strings"
-	"testing"
 )
 
+type discoveryHintCase struct {
+	name          string
+	foreign, fail bool
+}
+
 func TestDiscoveryHintIsAccountScopedAndNeverChangesPayment(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		foreign, fail bool
-	}{{"accepted", false, false}, {"foreign", true, false}, {"database failure", false, true}} {
+	for _, tc := range []discoveryHintCase{{"accepted", false, false}, {"foreign", true, false}, {"database failure", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, mock := mockRepository(t)
-			p, _ := discoveryRepositoryFixture()
-			hash := "0x" + strings.Repeat("a", 64)
-			mock.ExpectBegin()
-			query := mock.ExpectQuery(`SELECT .* FROM "payments" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3 .*FOR UPDATE`).WithArgs(repositoryTestAccount, false, p.ID, 1)
-			if tc.foreign {
-				query.WillReturnRows(sqlmock.NewRows([]string{"id"}))
-				mock.ExpectRollback()
-			} else {
-				query.WillReturnRows(discoveryPaymentRows(p))
-				insert := mock.ExpectExec(`INSERT INTO payment_discovery_hints`).WithArgs(p.ID, hash)
-				if tc.fail {
-					insert.WillReturnError(errors.New("database failure"))
-					mock.ExpectRollback()
-				} else {
-					insert.WillReturnResult(sqlmock.NewResult(0, 1))
-					mock.ExpectCommit()
-				}
-			}
-			got, err := repo.SetDiscoveryHint(repositoryTestContext(), p.ID, hash)
-			if tc.foreign && !errors.Is(err, gorm.ErrRecordNotFound) {
-				t.Fatalf("foreign: %v", err)
-			}
-			if tc.fail && err == nil {
-				t.Fatal("database failure not propagated")
-			}
-			if !tc.foreign && !tc.fail && (err != nil || got.Status != p.Status || got.TransactionHash != nil) {
-				t.Fatalf("got=%#v err=%v", got, err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertDiscoveryHint(t, tc)
 		})
 	}
 	if _, err := NewPayments(nil, 1, false).SetDiscoveryHint(context.Background(), uuid.New(), "x"); err == nil {
 		t.Fatal("missing principal accepted")
+	}
+}
+
+func assertDiscoveryHint(t *testing.T, tc discoveryHintCase) {
+	t.Helper()
+	repo, mock := mockRepository(t)
+	p, _ := discoveryRepositoryFixture()
+	hash := "0x" + strings.Repeat("a", 64)
+	mock.ExpectBegin()
+	query := mock.ExpectQuery(`SELECT .* FROM "payments" WHERE \(account_id = \$1 AND livemode = \$2\) AND id = \$3 .*FOR UPDATE`).WithArgs(repositoryTestAccount, false, p.ID, 1)
+	if tc.foreign {
+		query.WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectRollback()
+	} else {
+		query.WillReturnRows(discoveryPaymentRows(p))
+		insert := mock.ExpectExec(`INSERT INTO payment_discovery_hints`).WithArgs(p.ID, hash)
+		if tc.fail {
+			insert.WillReturnError(errors.New("database failure"))
+			mock.ExpectRollback()
+		} else {
+			insert.WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+		}
+	}
+	got, err := repo.SetDiscoveryHint(repositoryTestContext(), p.ID, hash)
+	if tc.foreign && !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("foreign: %v", err)
+	}
+	if tc.fail && err == nil {
+		t.Fatal("database failure not propagated")
+	}
+	if !tc.foreign && !tc.fail && (err != nil || got.Status != p.Status || got.TransactionHash != nil) {
+		t.Fatalf("got=%#v err=%v", got, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

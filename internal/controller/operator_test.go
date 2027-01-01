@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/admin"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
@@ -79,30 +81,7 @@ func TestOperatorEndpointRequiresSignedSingleUseRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := func(changed string, includeSignature bool) (int, string) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/admin/accounts", strings.NewReader(changed))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Content-Digest", digest)
-		if includeSignature {
-			req.Header.Set("Signature-Input", input)
-			req.Header.Set("Signature", signature)
-		}
-		res, err := app.Test(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = res.Body.Close() }()
-		if res.Header.Get("Cache-Control") != "no-store" {
-			t.Fatal("missing no-store")
-		}
-		var code string
-		if res.StatusCode == http.StatusUnauthorized {
-			var problem Problem
-			if err := json.NewDecoder(res.Body).Decode(&problem); err != nil {
-				t.Fatal(err)
-			}
-			code = problem.Code
-		}
-		return res.StatusCode, code
+		return operatorTestRequest(t, app, digest, input, signature, changed, includeSignature)
 	}
 	if got, code := request(body, false); got != http.StatusUnauthorized || code != "SIGNATURE_INVALID" {
 		t.Fatalf("unsigned: %d %s", got, code)
@@ -119,6 +98,33 @@ func TestOperatorEndpointRequiresSignedSingleUseRequest(t *testing.T) {
 	if operator.calls != 1 {
 		t.Fatalf("operator calls = %d", operator.calls)
 	}
+}
+
+func operatorTestRequest(t *testing.T, app *fiber.App, digest, input, signature, changed string, includeSignature bool) (int, string) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/admin/accounts", strings.NewReader(changed))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Digest", digest)
+	if includeSignature {
+		req.Header.Set("Signature-Input", input)
+		req.Header.Set("Signature", signature)
+	}
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("missing no-store")
+	}
+	var code string
+	if res.StatusCode == http.StatusUnauthorized {
+		var problem Problem
+		if err := json.NewDecoder(res.Body).Decode(&problem); err != nil {
+			t.Fatal(err)
+		}
+		code = problem.Code
+	}
+	return res.StatusCode, code
 }
 
 func TestOperatorRecoveryValidationAndErrorMapping(t *testing.T) {
@@ -221,39 +227,89 @@ type failingSignatureVerifier struct{ err error }
 
 func (v failingSignatureVerifier) Verify(context.Context, *http.Request) error { return v.err }
 
+type operatorProblemCase struct {
+	err                                        error
+	code, enTitle, enDetail, trTitle, trDetail string
+}
+
 func TestOperatorSignatureProblemsAreLocalized(t *testing.T) {
-	cases := []struct {
-		err                                        error
-		code, enTitle, enDetail, trTitle, trDetail string
-	}{
+	cases := []operatorProblemCase{
 		{admin.ErrInvalidSignature, "SIGNATURE_INVALID", "Invalid Signature", "The operator request signature is invalid.", "Geçersiz İmza", "Operatör isteğinin imzası geçersiz."},
 		{admin.ErrReplayed, "SIGNATURE_REPLAYED", "Signature Already Used", "The operator request signature was already used; sign the request again.", "İmza Daha Önce Kullanılmış", "Operatör isteğinin imzası daha önce kullanılmış; isteği yeniden imzalayın."},
 	}
 	for _, tc := range cases {
 		for _, locale := range []string{"en", "tr"} {
 			t.Run(tc.code+"/"+locale, func(t *testing.T) {
-				server := NewServer(nil, nil, func(context.Context) error { return nil })
-				server.SetOperator(failingSignatureVerifier{tc.err}, &operatorStub{})
-				req := httptest.NewRequest(http.MethodPost, "/v1/admin/accounts", strings.NewReader(`{}`))
-				req.Header.Set("Accept-Language", locale)
-				req.Header.Set("Content-Type", "application/json")
-				res, err := server.Handler().Test(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = res.Body.Close() }()
-				var problem Problem
-				if err := json.NewDecoder(res.Body).Decode(&problem); err != nil {
-					t.Fatal(err)
-				}
-				title, detail := tc.enTitle, tc.enDetail
-				if locale == "tr" {
-					title, detail = tc.trTitle, tc.trDetail
-				}
-				if res.StatusCode != 401 || problem.Status != 401 || problem.Type != "about:blank" || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || !strings.HasPrefix(res.Header.Get("Content-Type"), "application/problem+json") {
-					t.Fatalf("status=%d problem=%#v", res.StatusCode, problem)
-				}
+				assertOperatorProblem(t, tc, locale)
 			})
 		}
+	}
+}
+
+func assertOperatorProblem(t *testing.T, tc operatorProblemCase, locale string) {
+	t.Helper()
+	server := NewServer(nil, nil, func(context.Context) error { return nil })
+	server.SetOperator(failingSignatureVerifier{tc.err}, &operatorStub{})
+	req := httptest.NewRequest(http.MethodPost, "/v1/admin/accounts", strings.NewReader(`{}`))
+	req.Header.Set("Accept-Language", locale)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := server.Handler().Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	var problem Problem
+	if err := json.NewDecoder(res.Body).Decode(&problem); err != nil {
+		t.Fatal(err)
+	}
+	title, detail := tc.enTitle, tc.enDetail
+	if locale == "tr" {
+		title, detail = tc.trTitle, tc.trDetail
+	}
+	if res.StatusCode != 401 || problem.Status != 401 || problem.Type != "about:blank" || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || !strings.HasPrefix(res.Header.Get("Content-Type"), "application/problem+json") {
+		t.Fatalf("status=%d problem=%#v", res.StatusCode, problem)
+	}
+}
+
+type operatorFailureCase struct {
+	name        string
+	configure   func(*Server)
+	idempotency bool
+}
+
+func TestOperatorAuthenticationDependencyFailures(t *testing.T) {
+	for _, tc := range []operatorFailureCase{
+		{name: "operator not configured"},
+		{name: "signature verification storage unavailable", configure: func(s *Server) {
+			s.SetOperator(failingSignatureVerifier{errors.New("storage unavailable")}, &operatorStub{})
+		}},
+		{name: "idempotency storage unavailable", configure: func(s *Server) { s.SetOperator(acceptOperatorSignature{}, &operatorStub{}) }, idempotency: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertOperatorDependencyFailure(t, tc)
+		})
+	}
+}
+
+func assertOperatorDependencyFailure(t *testing.T, tc operatorFailureCase) {
+	t.Helper()
+	server := NewServer(nil, nil, func(context.Context) error { return nil })
+	if tc.configure != nil {
+		tc.configure(server)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/admin/accounts", strings.NewReader(`{}`))
+	if tc.idempotency {
+		req.Header.Set("Idempotency-Key", "attempt")
+	}
+	res, err := server.Handler().Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	if res.Header.Get("Retry-After") == "" {
+		t.Fatal("missing retry guidance")
 	}
 }

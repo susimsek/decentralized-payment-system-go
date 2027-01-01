@@ -60,7 +60,7 @@ func (c *Client) origin(ctx context.Context, hash string) (verifiedOrigin, error
 // missing receipt alone. The original nonce must have been captured from both
 // providers when it was attached. Both must independently verify the candidate.
 func (v *Verified) VerifyReplacement(ctx context.Context, request ReplacementRequest) (ReplacementEvidence, error) {
-	original, candidate, payer, recipient, amount := request.Original, request.Candidate, request.Payer, request.Recipient, request.Amount
+	original, candidate, payer := request.Original, request.Candidate, request.Payer
 	nonce, confirmations := request.Nonce, request.Confirmations
 	if !common.IsHexHash(original) || !common.IsHexHash(candidate) || strings.EqualFold(original, candidate) || !common.IsHexAddress(payer) {
 		return ReplacementEvidence{}, ErrInvalidTransfer
@@ -92,22 +92,29 @@ func (v *Verified) VerifyReplacement(ctx context.Context, request ReplacementReq
 	}
 	pays := false
 	if status == "confirmed" {
-		first := v.primary.VerifyTransfer(ctx, candidate, payer, recipient, amount)
-		second := v.verification.VerifyTransfer(ctx, candidate, payer, recipient, amount)
-		switch {
-		case first == nil && second == nil:
-			pays = true
-		case errors.Is(first, ErrInvalidTransfer) && errors.Is(second, ErrInvalidTransfer):
-			// A finalized different payment or cancellation replaces the intent.
-		case first != nil && !errors.Is(first, ErrInvalidTransfer):
-			return ReplacementEvidence{}, first
-		case second != nil && !errors.Is(second, ErrInvalidTransfer):
-			return ReplacementEvidence{}, second
-		default:
-			return ReplacementEvidence{}, ErrProviderDisagreement
+		pays, err = v.replacementPays(ctx, request)
+		if err != nil {
+			return ReplacementEvidence{}, err
 		}
 	}
 	return ReplacementEvidence{Status: status, BlockHash: block, Pays: pays, Anchor: anchor}, nil
+}
+
+func (v *Verified) replacementPays(ctx context.Context, request ReplacementRequest) (bool, error) {
+	first := v.primary.VerifyTransfer(ctx, request.Candidate, request.Payer, request.Recipient, request.Amount)
+	second := v.verification.VerifyTransfer(ctx, request.Candidate, request.Payer, request.Recipient, request.Amount)
+	switch {
+	case first == nil && second == nil:
+		return true, nil
+	case errors.Is(first, ErrInvalidTransfer) && errors.Is(second, ErrInvalidTransfer):
+		return false, nil
+	case first != nil && !errors.Is(first, ErrInvalidTransfer):
+		return false, first
+	case second != nil && !errors.Is(second, ErrInvalidTransfer):
+		return false, second
+	default:
+		return false, ErrProviderDisagreement
+	}
 }
 
 func (v *Verified) requireMissingReceipt(ctx context.Context, hash string, confirmations uint64) error {

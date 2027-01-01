@@ -86,13 +86,9 @@ func Load() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	origin := os.Getenv("PUBLIC_ORIGIN")
-	if origin == "" {
-		return Settings{}, fmt.Errorf("PUBLIC_ORIGIN is required")
-	}
-	adminID, adminKey := os.Getenv("ADMIN_KEY_ID"), os.Getenv("ADMIN_PUBLIC_KEY")
-	if (adminID != "" || adminKey != "") && (adminID == "" || adminKey == "" || origin == "") {
-		return Settings{}, fmt.Errorf("PUBLIC_ORIGIN, ADMIN_KEY_ID and ADMIN_PUBLIC_KEY are required together")
+	origin, adminID, adminKey, err := loadOperatorSettings()
+	if err != nil {
+		return Settings{}, err
 	}
 	return Settings{
 		Port: port, DatabaseURL: databaseURL, EVMRPCURL: evm.rpcURL, EVMVerificationRPCURL: evm.verificationRPCURL,
@@ -102,6 +98,18 @@ func Load() (Settings, error) {
 		PublicOrigin: origin, AdminKeyID: adminID, AdminPublicKey: adminKey,
 		RateTestPerSecond: rates.test, RateLivePerSecond: rates.live, RateTestGlobalPerSecond: rates.global, RateAuthFailuresPerMinute: rates.auth,
 	}, nil
+}
+
+func loadOperatorSettings() (string, string, string, error) {
+	origin := os.Getenv("PUBLIC_ORIGIN")
+	if origin == "" {
+		return "", "", "", fmt.Errorf("PUBLIC_ORIGIN is required")
+	}
+	adminID, adminKey := os.Getenv("ADMIN_KEY_ID"), os.Getenv("ADMIN_PUBLIC_KEY")
+	if (adminID != "" || adminKey != "") && (adminID == "" || adminKey == "") {
+		return "", "", "", fmt.Errorf("PUBLIC_ORIGIN, ADMIN_KEY_ID and ADMIN_PUBLIC_KEY are required together")
+	}
+	return origin, adminID, adminKey, nil
 }
 
 type rateSettings struct{ test, live, global, auth int }

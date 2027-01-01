@@ -50,37 +50,44 @@ func TestSubmitPersistsVerifiedOriginForReplacement(t *testing.T) {
 	}
 }
 
+type originFailureCase struct {
+	name       string
+	withWriter bool
+	originErr  error
+}
+
 func TestSubmitRejectsUnverifiableTransactionOrigin(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		withWriter bool
-		originErr  error
-	}{
+	for _, tc := range []originFailureCase{
 		{name: "repository does not persist nonce"},
 		{name: "providers disagree", withWriter: true, originErr: errors.New("provider disagreement")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := newPaymentStore()
-			id := uuid.New()
-			base.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending, PayerAddress: testPayer, RecipientAddress: testRecipient, AmountWei: "10", ExpiresAt: time.Now().Add(time.Hour)}
-			client := &originTestChain{chainClient: &chainClient{}, err: tc.originErr}
-			var store PaymentStore = base
-			if tc.withWriter {
-				store = &originTestStore{paymentStore: base}
-			}
-			_, err := NewPayments(store, client, 1, 1).Submit(context.Background(), id, "0x"+strings.Repeat("a", 64))
-			if err == nil {
-				t.Fatal("unverifiable transaction was accepted")
-			}
-			if tc.originErr != nil {
-				var diagnosticErr *diagnostic.Error
-				if !errors.Is(err, tc.originErr) || !errors.As(err, &diagnosticErr) || diagnosticErr.Dependency != "evm_rpc" {
-					t.Fatalf("origin error = %v", err)
-				}
-			}
-			if got := base.payments[id]; got.Status != entity.PaymentPending || got.TransactionHash != nil {
-				t.Fatalf("payment changed after refusal: %#v", got)
-			}
+			assertUnverifiableOrigin(t, tc)
 		})
+	}
+}
+
+func assertUnverifiableOrigin(t *testing.T, tc originFailureCase) {
+	t.Helper()
+	base := newPaymentStore()
+	id := uuid.New()
+	base.payments[id] = entity.Payment{ID: id, Status: entity.PaymentPending, PayerAddress: testPayer, RecipientAddress: testRecipient, AmountWei: "10", ExpiresAt: time.Now().Add(time.Hour)}
+	client := &originTestChain{chainClient: &chainClient{}, err: tc.originErr}
+	var store PaymentStore = base
+	if tc.withWriter {
+		store = &originTestStore{paymentStore: base}
+	}
+	_, err := NewPayments(store, client, 1, 1).Submit(context.Background(), id, "0x"+strings.Repeat("a", 64))
+	if err == nil {
+		t.Fatal("unverifiable transaction was accepted")
+	}
+	if tc.originErr != nil {
+		var diagnosticErr *diagnostic.Error
+		if !errors.Is(err, tc.originErr) || !errors.As(err, &diagnosticErr) || diagnosticErr.Dependency != "evm_rpc" {
+			t.Fatalf("origin error = %v", err)
+		}
+	}
+	if got := base.payments[id]; got.Status != entity.PaymentPending || got.TransactionHash != nil {
+		t.Fatalf("payment changed after refusal: %#v", got)
 	}
 }

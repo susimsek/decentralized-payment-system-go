@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dunglas/httpsfv"
 	"github.com/yaronf/httpsign"
 )
 
@@ -139,5 +140,43 @@ func TestOperatorConfigurationAndStorageFailure(t *testing.T) {
 	tooLarge.Body = io.NopCloser(bytes.NewReader(make([]byte, (1<<20)+1)))
 	if err := v.Verify(context.Background(), tooLarge); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatal(err)
+	}
+}
+
+func TestSignatureInputPolicy(t *testing.T) {
+	fields := []string{"@method", "@target-uri", "content-digest"}
+	cases := []struct {
+		name, input string
+		valid       bool
+	}{
+		{"valid", `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="operator";alg="ed25519"`, true},
+		{"missing key id", `sig1=("@method" "@target-uri" "content-digest");created=1`, false},
+		{"wrong key id", `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="other"`, false},
+		{"missing created", `sig1=("@method" "@target-uri" "content-digest");keyid="operator"`, false},
+		{"invalid created", `sig1=("@method" "@target-uri" "content-digest");created="1";keyid="operator"`, false},
+		{"unexpected parameter", `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="operator";nonce="x"`, false},
+		{"wrong algorithm", `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="operator";alg="rsa"`, false},
+		{"wrong fields", `sig1=("@method" "content-digest" "@target-uri");created=1;keyid="operator"`, false},
+		{"extra item parameter", `sig1=("@method";foo=1 "@target-uri" "content-digest");created=1;keyid="operator"`, false},
+		{"missing field", `sig1=("@method" "content-digest");created=1;keyid="operator"`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dict, err := httpsfv.UnmarshalDictionary([]string{tc.input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			member, ok := dict.Get("sig1")
+			if !ok {
+				t.Fatal("signature label missing")
+			}
+			input, ok := member.(httpsfv.InnerList)
+			if !ok {
+				t.Fatal("signature input is not a list")
+			}
+			if got := validInput(input, fields, "operator"); got != tc.valid {
+				t.Fatalf("accepted=%v", got)
+			}
+		})
 	}
 }

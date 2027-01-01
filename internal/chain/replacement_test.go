@@ -146,3 +146,63 @@ func TestClientOriginChecksSignedTransactionAndAvailability(t *testing.T) {
 		t.Fatal("unavailable provider accepted")
 	}
 }
+
+type failedCheckpointStore struct{ err error }
+
+func (s failedCheckpointStore) Load(context.Context) (checkpoint.State, error) {
+	return checkpoint.State{}, s.err
+}
+func (s failedCheckpointStore) CompareAndSet(context.Context, checkpoint.State, checkpoint.State) (bool, error) {
+	return false, s.err
+}
+
+func TestReplacementRejectsInvalidOrUnavailableEvidence(t *testing.T) {
+	ctx := context.Background()
+	a, b := newReplacementProvider(), newReplacementProvider()
+	v := replacementVerifier(a, b)
+	if _, err := v.VerifyReplacement(ctx, ReplacementRequest{Original: "invalid"}); !errors.Is(err, ErrInvalidTransfer) {
+		t.Fatalf("invalid replacement = %v", err)
+	}
+	if _, err := v.OriginalOrigin(ctx, "invalid", payerAddress); !errors.Is(err, ErrInvalidTransfer) {
+		t.Fatalf("invalid origin = %v", err)
+	}
+	failure := errors.New("checkpoint unavailable")
+	v.checkpoints = failedCheckpointStore{err: failure}
+	request := ReplacementRequest{Original: originalHash, Candidate: candidateHash, Payer: payerAddress}
+	if _, err := v.VerifyReplacement(ctx, request); !errors.Is(err, failure) {
+		t.Fatalf("replacement checkpoint = %v", err)
+	}
+	if _, err := v.OriginalOrigin(ctx, originalHash, payerAddress); !errors.Is(err, failure) {
+		t.Fatalf("origin checkpoint = %v", err)
+	}
+	v.checkpoints = &memoryCheckpoints{state: checkpoint.State{ChainID: 31337, Frozen: true}}
+	if _, err := v.VerifyReplacement(ctx, request); !errors.Is(err, checkpoint.ErrFrozen) {
+		t.Fatalf("frozen replacement = %v", err)
+	}
+	if _, err := v.OriginalOrigin(ctx, originalHash, payerAddress); !errors.Is(err, checkpoint.ErrFrozen) {
+		t.Fatalf("frozen origin = %v", err)
+	}
+}
+
+func TestReplacementPropagatesSecondaryProviderFailures(t *testing.T) {
+	ctx := context.Background()
+	failure := errors.New("secondary provider unavailable")
+	a, b := newReplacementProvider(), newReplacementProvider()
+	v := replacementVerifier(a, b)
+	b.originalOriginErr = failure
+	if _, err := v.OriginalOrigin(ctx, originalHash, payerAddress); !errors.Is(err, failure) {
+		t.Fatalf("origin = %v", err)
+	}
+	b.originalReceiptErr = failure
+	if err := v.requireMissingReceipt(ctx, originalHash, 2); !errors.Is(err, failure) {
+		t.Fatalf("receipt = %v", err)
+	}
+	b.candidateOriginErr = failure
+	if err := v.requireCandidateOrigin(ctx, candidateHash, common.HexToAddress(payerAddress), 5); !errors.Is(err, failure) {
+		t.Fatalf("candidate = %v", err)
+	}
+	b.verifyErr = failure
+	if _, err := v.replacementPays(ctx, ReplacementRequest{Candidate: candidateHash, Payer: payerAddress, Recipient: recipientAddress, Amount: "100"}); !errors.Is(err, failure) {
+		t.Fatalf("transfer = %v", err)
+	}
+}

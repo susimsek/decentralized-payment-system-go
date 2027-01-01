@@ -115,37 +115,44 @@ func (r *Payments) ApplyDiscovery(ctx context.Context, expected entity.Payment, 
 		if !sameDiscoverySnapshot(payment, expected) {
 			return nil
 		}
-		previousStatus := payment.Status
 		if err := storeDiscoveryDeposits(tx, payment, observation); err != nil {
 			return err
 		}
-		updates := map[string]any{"discovery_next_block": observation.Height + 1, "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "reconciliation_version": gorm.Expr("reconciliation_version + 1")}
-		status, reason := "", ""
-		if payment.Status == entity.PaymentPending && observation.TransactionHash != "" {
-			if err := claimPaymentHash(tx, payment.ID, observation.TransactionHash); err != nil {
-				return err
-			}
-			status, reason = entity.PaymentConfirmed, "deposit_discovered"
-			updates["transaction_hash"], updates["transaction_nonce"] = observation.TransactionHash, strconv.FormatUint(observation.TransactionNonce, 10)
-			updates["receipt_block_hash"], updates["finality_verified"] = observation.BlockHash, true
-		} else if payment.Status == entity.PaymentPending && observation.BlockTime.After(payment.ExpiresAt) {
-			status, reason = entity.PaymentExpired, "deposit_window_expired"
-		}
-		if status != "" {
-			updates["status"] = status
-		}
-		if err := tx.Model(&payment).Updates(updates).Error; err != nil {
+		if err := updateDiscoveryPayment(tx, payment, observation); err != nil {
 			return err
-		}
-		if status != "" {
-			if err := tx.Create(&entity.PaymentEvent{PaymentID: payment.ID, FromStatus: previousStatus, ToStatus: status, Reason: reason}).Error; err != nil {
-				return err
-			}
 		}
 		applied = true
 		return nil
 	})
 	return applied && err == nil, err
+}
+
+func updateDiscoveryPayment(tx *gorm.DB, payment entity.Payment, observation entity.DiscoveryResult) error {
+	previousStatus := payment.Status
+	updates := map[string]any{"discovery_next_block": observation.Height + 1, "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "reconciliation_version": gorm.Expr("reconciliation_version + 1")}
+	status, reason := "", ""
+	if payment.Status == entity.PaymentPending && observation.TransactionHash != "" {
+		if err := claimPaymentHash(tx, payment.ID, observation.TransactionHash); err != nil {
+			return err
+		}
+		status, reason = entity.PaymentConfirmed, "deposit_discovered"
+		updates["transaction_hash"], updates["transaction_nonce"] = observation.TransactionHash, strconv.FormatUint(observation.TransactionNonce, 10)
+		updates["receipt_block_hash"], updates["finality_verified"] = observation.BlockHash, true
+	} else if payment.Status == entity.PaymentPending && observation.BlockTime.After(payment.ExpiresAt) {
+		status, reason = entity.PaymentExpired, "deposit_window_expired"
+	}
+	if status != "" {
+		updates["status"] = status
+	}
+	if err := tx.Model(&payment).Updates(updates).Error; err != nil {
+		return err
+	}
+	if status != "" {
+		if err := tx.Create(&entity.PaymentEvent{PaymentID: payment.ID, FromStatus: previousStatus, ToStatus: status, Reason: reason}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func storeDiscoveryDeposits(tx *gorm.DB, payment entity.Payment, observation entity.DiscoveryResult) error {

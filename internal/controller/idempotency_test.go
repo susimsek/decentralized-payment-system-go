@@ -167,28 +167,7 @@ func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing
 	server := newTestServer(service.NewPayments(store, &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }, service.NewIdempotency(keys))
 	app := server.Handler()
 	body := `{"payerAddress":"0x1111111111111111111111111111111111111111","recipientAddress":"0x2222222222222222222222222222222222222222","amountWei":"100"}`
-	request := func(key, body string, language ...string) (int, http.Header, []byte) {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
-		if len(language) > 0 {
-			req.Header.Set("Accept-Language", language[0])
-		}
-		if key != "" {
-			req.Header.Set(idempotencyHeader, key)
-		}
-		response, err := app.Test(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = response.Body.Close() }()
-		data, err := io.ReadAll(response.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return response.StatusCode, response.Header.Clone(), data
-	}
+	request := idempotencyRequester(t, app)
 	firstStatus, firstHeader, firstBody := request("retry-key", body)
 	if firstStatus != http.StatusCreated {
 		t.Fatalf("first = %d %s", firstStatus, firstBody)
@@ -232,6 +211,32 @@ func TestIdempotencyReplaysOriginalResponseAndRejectsDifferentRequest(t *testing
 	noKeyStatus, _, noKeyBody := request("", body)
 	if noKeyStatus != http.StatusCreated {
 		t.Fatalf("unkeyed = %d %s", noKeyStatus, noKeyBody)
+	}
+}
+
+func idempotencyRequester(t *testing.T, app *fiber.App) func(string, string, ...string) (int, http.Header, []byte) {
+	t.Helper()
+	return func(key, body string, language ...string) (int, http.Header, []byte) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/payments", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+controllerAPIKey)
+		if len(language) > 0 {
+			req.Header.Set("Accept-Language", language[0])
+		}
+		if key != "" {
+			req.Header.Set(idempotencyHeader, key)
+		}
+		response, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		data, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response.StatusCode, response.Header.Clone(), data
 	}
 }
 

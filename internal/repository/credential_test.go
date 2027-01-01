@@ -122,3 +122,36 @@ func TestAuthenticateOnlyValidFormatUsesSlotAndReleasesOnError(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCredentialRejectsMalformedPermissionsAndCanceledContext(t *testing.T) {
+	payments, mock := mockRepository(t)
+	store := testCredentials(t, payments.db)
+	digest := tenancy.KeyHash("stored credential")
+	id, account := uuid.New(), uuid.New()
+	rows := sqlmock.NewRows([]string{"id", "account_id", "kind", "permissions", "account_active"}).AddRow(id, account, "restricted", []byte(`not-json`), true)
+	mock.ExpectQuery(`SELECT .* FROM "api_keys" JOIN accounts ON accounts.id = api_keys.account_id WHERE api_keys.key_hash = \$1 LIMIT \$2`).WithArgs(digest[:], 1).WillReturnRows(rows)
+	if _, err := store.LookupCredential(context.Background(), digest); err == nil {
+		t.Fatal("malformed permissions accepted")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.LookupCredential(ctx, digest); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup = %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWaitingAuthenticationSlotRespondsToCancellation(t *testing.T) {
+	store := testCredentials(t, nil, 1)
+	store.authSlots <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan error, 1)
+	go func() { finished <- store.acquireAuthSlot(ctx, time.Second) }()
+	cancel()
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting slot = %v", err)
+	}
+	<-store.authSlots
+}

@@ -131,51 +131,56 @@ func (r *Treasuries) AcceptTreasury(ctx context.Context, expected entity.Treasur
 		if err := activateDueTreasury(tx, p.Scope, expected.ChainID); err != nil {
 			return err
 		}
-		var now time.Time
-		if err := tx.Raw("SELECT CURRENT_TIMESTAMP").Row().Scan(&now); err != nil {
-			return err
-		}
-		var active entity.Treasury
-		activeErr := tx.Where(treasuryStatusScope, p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, "active").Take(&active).Error
-		if activeErr != nil && !errors.Is(activeErr, gorm.ErrRecordNotFound) {
-			return activeErr
-		}
-		if err := ensureNoPendingTreasury(tx, p.Scope, expected.ChainID); err != nil {
-			return err
-		}
-		if activeErr == nil && strings.EqualFold(active.Address, challenge.Address) {
-			return treasury.ErrUnchanged
-		}
-		status, effective := "active", now
-		if p.Scope.LiveMode && activeErr == nil {
-			status, effective = "pending", now.Add(48*time.Hour)
-		}
-		if status == "active" && activeErr == nil {
-			if err := tx.Model(&active).Update("status", "replaced").Error; err != nil {
-				return err
-			}
-			if err := tx.Create(&entity.TreasuryEvent{TreasuryID: active.ID, ActorKeyID: &p.KeyID, Action: "treasury.replaced"}).Error; err != nil {
-				return err
-			}
-		}
-		row := entity.Treasury{ID: uuid.New(), AccountID: p.Scope.AccountID, Livemode: p.Scope.LiveMode, ChainID: expected.ChainID, Address: challenge.Address, Status: status, EffectiveAt: effective}
-		if err := tx.Create(&row).Error; err != nil {
-			return err
-		}
-		if err := tx.Create(&entity.TreasuryEvent{TreasuryID: row.ID, ActorKeyID: &p.KeyID, Action: "treasury.created"}).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&challenge).Update("consumed_at", gorm.Expr("CURRENT_TIMESTAMP")).Error; err != nil {
-			return err
-		}
-		view = treasuryView(row)
-		return storeTreasuryResponse(ctx, tx, view)
+		view, err = createAcceptedTreasury(ctx, tx, p, expected, challenge)
+		return err
 	})
 	clearFailedClaim(ctx, err)
 	if err != nil {
 		return treasury.View{}, err
 	}
 	return view, nil
+}
+
+func createAcceptedTreasury(ctx context.Context, tx *gorm.DB, p tenancy.Principal, expected, challenge entity.TreasuryChallenge) (treasury.View, error) {
+	var now time.Time
+	if err := tx.Raw("SELECT CURRENT_TIMESTAMP").Row().Scan(&now); err != nil {
+		return treasury.View{}, err
+	}
+	var active entity.Treasury
+	activeErr := tx.Where(treasuryStatusScope, p.Scope.AccountID, p.Scope.LiveMode, expected.ChainID, "active").Take(&active).Error
+	if activeErr != nil && !errors.Is(activeErr, gorm.ErrRecordNotFound) {
+		return treasury.View{}, activeErr
+	}
+	if err := ensureNoPendingTreasury(tx, p.Scope, expected.ChainID); err != nil {
+		return treasury.View{}, err
+	}
+	if activeErr == nil && strings.EqualFold(active.Address, challenge.Address) {
+		return treasury.View{}, treasury.ErrUnchanged
+	}
+	status, effective := "active", now
+	if p.Scope.LiveMode && activeErr == nil {
+		status, effective = "pending", now.Add(48*time.Hour)
+	}
+	if status == "active" && activeErr == nil {
+		if err := tx.Model(&active).Update("status", "replaced").Error; err != nil {
+			return treasury.View{}, err
+		}
+		if err := tx.Create(&entity.TreasuryEvent{TreasuryID: active.ID, ActorKeyID: &p.KeyID, Action: "treasury.replaced"}).Error; err != nil {
+			return treasury.View{}, err
+		}
+	}
+	row := entity.Treasury{ID: uuid.New(), AccountID: p.Scope.AccountID, Livemode: p.Scope.LiveMode, ChainID: expected.ChainID, Address: challenge.Address, Status: status, EffectiveAt: effective}
+	if err := tx.Create(&row).Error; err != nil {
+		return treasury.View{}, err
+	}
+	if err := tx.Create(&entity.TreasuryEvent{TreasuryID: row.ID, ActorKeyID: &p.KeyID, Action: "treasury.created"}).Error; err != nil {
+		return treasury.View{}, err
+	}
+	if err := tx.Model(&challenge).Update("consumed_at", gorm.Expr("CURRENT_TIMESTAMP")).Error; err != nil {
+		return treasury.View{}, err
+	}
+	view := treasuryView(row)
+	return view, storeTreasuryResponse(ctx, tx, view)
 }
 
 func loadChallengeForAcceptance(tx *gorm.DB, p tenancy.Principal, expected entity.TreasuryChallenge) (entity.TreasuryChallenge, error) {

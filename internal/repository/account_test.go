@@ -15,37 +15,42 @@ import (
 
 func TestProvisionAccountCreatesSeparateModeKeys(t *testing.T) {
 	for _, live := range []bool{false, true} {
-		payments, mock := mockRepository(t)
-		mock.ExpectBegin()
-		mock.ExpectExec(`INSERT INTO "accounts"`).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+		assertProvisionAccountModes(t, live)
+	}
+}
+
+func assertProvisionAccountModes(t *testing.T, live bool) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "accounts"`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	if live {
 		mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-		if live {
-			mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+		mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	}
+	mock.ExpectCommit()
+	account, keys, err := NewCredentials(payments.db).ProvisionAccount(context.Background(), " merchant ", live)
+	if err != nil || account.Name != "merchant" || account.LiveEnabled != live {
+		t.Fatalf("ProvisionAccount() = %#v, %v", account, err)
+	}
+	want := 1
+	if live {
+		want = 2
+	}
+	if len(keys) != want {
+		t.Fatalf("got %d keys", len(keys))
+	}
+	for i, key := range keys {
+		format, err := tenancy.ParseKey(key.Secret)
+		if err != nil || format.Kind != tenancy.SecretKey || format.LiveMode != (i == 1) {
+			t.Fatalf("invalid initial key: %v", err)
 		}
-		mock.ExpectCommit()
-		account, keys, err := NewCredentials(payments.db).ProvisionAccount(context.Background(), " merchant ", live)
-		if err != nil || account.Name != "merchant" || account.LiveEnabled != live {
-			t.Fatalf("ProvisionAccount() = %#v, %v", account, err)
-		}
-		want := 1
-		if live {
-			want = 2
-		}
-		if len(keys) != want {
-			t.Fatalf("got %d keys", len(keys))
-		}
-		for i, key := range keys {
-			format, err := tenancy.ParseKey(key.Secret)
-			if err != nil || format.Kind != tenancy.SecretKey || format.LiveMode != (i == 1) {
-				t.Fatalf("invalid initial key: %v", err)
-			}
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatal(err)
-		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -69,50 +74,57 @@ func TestProvisionAccountRollsBackOnKeyFailure(t *testing.T) {
 	}
 }
 
+type recoveryModeCase struct {
+	name                      string
+	live, active, enabled, ok bool
+}
+
 func TestOperatorKeyRecoveryEnforcesAccountMode(t *testing.T) {
-	for _, tc := range []struct {
-		name                      string
-		live, active, enabled, ok bool
-	}{
+	for _, tc := range []recoveryModeCase{
 		{"test", false, true, false, true},
 		{"live", true, true, true, true},
 		{"live disabled", true, true, false, false},
 		{"account disabled", false, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			account := uuid.New()
-			mock.ExpectBegin()
-			mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(account, 1).
-				WillReturnRows(sqlmock.NewRows([]string{"id", "active", "live_enabled"}).AddRow(account, tc.active, tc.enabled))
-			if tc.ok {
-				mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-				mock.ExpectCommit()
-			} else {
-				mock.ExpectRollback()
-			}
-			key, err := NewCredentials(payments.db).RecoverAccountKey(context.Background(), account, tc.live)
-			if (err == nil) != tc.ok {
-				t.Fatalf("recovery = %v", err)
-			}
-			if tc.ok {
-				format, err := tenancy.ParseKey(key.Secret)
-				if err != nil || format.LiveMode != tc.live {
-					t.Fatal("invalid recovered key")
-				}
-			}
-			if !tc.ok && key.Secret != "" {
-				t.Fatal("failed transaction exposed a key")
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertRecoveryMode(t, tc)
 		})
 	}
 	payments, _ := mockRepository(t)
 	if _, err := NewCredentials(payments.db).RecoverAccountKey(context.Background(), uuid.Nil, false); !errors.Is(err, tenancy.ErrUnauthenticated) {
 		t.Fatalf("empty account: %v", err)
+	}
+}
+
+func assertRecoveryMode(t *testing.T, tc recoveryModeCase) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	account := uuid.New()
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(account, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "active", "live_enabled"}).AddRow(account, tc.active, tc.enabled))
+	if tc.ok {
+		mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+		mock.ExpectCommit()
+	} else {
+		mock.ExpectRollback()
+	}
+	key, err := NewCredentials(payments.db).RecoverAccountKey(context.Background(), account, tc.live)
+	if (err == nil) != tc.ok {
+		t.Fatalf("recovery = %v", err)
+	}
+	if tc.ok {
+		format, err := tenancy.ParseKey(key.Secret)
+		if err != nil || format.LiveMode != tc.live {
+			t.Fatal("invalid recovered key")
+		}
+	}
+	if !tc.ok && key.Secret != "" {
+		t.Fatal("failed transaction exposed a key")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -144,44 +156,51 @@ func TestDetailedAccountProvisionAndRevokingRecovery(t *testing.T) {
 	}
 }
 
+type liveAccessCase struct {
+	name     string
+	enabled  bool
+	existing int64
+	newKey   bool
+}
+
 func TestSetLiveAccessIssuesOnlyMissingPermanentKey(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		enabled  bool
-		existing int64
-		newKey   bool
-	}{
+	for _, tc := range []liveAccessCase{
 		{"enable first time", true, 0, true}, {"enable existing", true, 1, false}, {"disable", false, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			id := uuid.New()
-			mock.ExpectBegin()
-			mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(id, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "active", "live_enabled"}).AddRow(id, "merchant", true, !tc.enabled))
-			if tc.enabled {
-				mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(tc.existing))
-				if tc.newKey {
-					mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
-					mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-				}
-			}
-			mock.ExpectExec(`UPDATE "accounts" SET "live_enabled"`).WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
-			mock.ExpectCommit()
-			account, key, err := NewCredentials(payments.db).SetLiveAccess(context.Background(), id, tc.enabled, "approved")
-			if err != nil || account.LiveEnabled != tc.enabled || (key != nil) != tc.newKey {
-				t.Fatalf("account=%#v key=%#v err=%v", account, key, err)
-			}
-			if key != nil {
-				format, err := tenancy.ParseKey(key.Secret)
-				if err != nil || !format.LiveMode {
-					t.Fatal("invalid live secret")
-				}
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertLiveAccess(t, tc)
 		})
+	}
+}
+
+func assertLiveAccess(t *testing.T, tc liveAccessCase) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	id := uuid.New()
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(id, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "active", "live_enabled"}).AddRow(id, "merchant", true, !tc.enabled))
+	if tc.enabled {
+		mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(tc.existing))
+		if tc.newKey {
+			mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+		}
+	}
+	mock.ExpectExec(`UPDATE "accounts" SET "live_enabled"`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	mock.ExpectCommit()
+	account, key, err := NewCredentials(payments.db).SetLiveAccess(context.Background(), id, tc.enabled, "approved")
+	if err != nil || account.LiveEnabled != tc.enabled || (key != nil) != tc.newKey {
+		t.Fatalf("account=%#v key=%#v err=%v", account, key, err)
+	}
+	if key != nil {
+		format, err := tenancy.ParseKey(key.Secret)
+		if err != nil || !format.LiveMode {
+			t.Fatal("invalid live secret")
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -276,37 +295,42 @@ func TestOperatorRecoveryAuditFailureReturnsNoSecret(t *testing.T) {
 func TestEnableLiveAccessRollsBackDatabaseFailures(t *testing.T) {
 	for _, stage := range []string{"count", "insert", "key_audit", "account_audit"} {
 		t.Run(stage, func(t *testing.T) {
-			payments, mock := mockRepository(t)
-			id := uuid.New()
-			failure := errors.New("database unavailable")
-			mock.ExpectBegin()
-			mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(id, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(id, true))
-			if stage == "count" {
-				mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnError(failure)
-			} else {
-				mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-				if stage == "insert" {
-					mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnError(failure)
-				} else {
-					mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
-					if stage == "key_audit" {
-						mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnError(failure)
-					} else {
-						mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-						mock.ExpectExec(`UPDATE "accounts" SET "live_enabled"`).WillReturnResult(sqlmock.NewResult(0, 1))
-						mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnError(failure)
-					}
-				}
-			}
-			mock.ExpectRollback()
-			_, key, err := NewCredentials(payments.db).SetLiveAccess(context.Background(), id, true, "approved")
-			if !errors.Is(err, failure) || key != nil {
-				t.Fatalf("err=%v, returned key=%v", err, key != nil)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
+			assertEnableLiveAccessFailure(t, stage)
 		})
+	}
+}
+
+func assertEnableLiveAccessFailure(t *testing.T, stage string) {
+	t.Helper()
+	payments, mock := mockRepository(t)
+	id := uuid.New()
+	failure := errors.New("database unavailable")
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "accounts" WHERE id = \$1 .*FOR UPDATE`).WithArgs(id, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "active"}).AddRow(id, true))
+	if stage == "count" {
+		mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnError(failure)
+	} else {
+		mock.ExpectQuery(`SELECT count\(\*\) FROM "api_keys"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		if stage == "insert" {
+			mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnError(failure)
+		} else {
+			mock.ExpectExec(`INSERT INTO "api_keys"`).WillReturnResult(sqlmock.NewResult(0, 1))
+			if stage == "key_audit" {
+				mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnError(failure)
+			} else {
+				mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+				mock.ExpectExec(`UPDATE "accounts" SET "live_enabled"`).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery(`INSERT INTO "account_audits"`).WillReturnError(failure)
+			}
+		}
+	}
+	mock.ExpectRollback()
+	_, key, err := NewCredentials(payments.db).SetLiveAccess(context.Background(), id, true, "approved")
+	if !errors.Is(err, failure) || key != nil {
+		t.Fatalf("err=%v, returned key=%v", err, key != nil)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

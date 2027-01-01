@@ -111,3 +111,30 @@ func TestReplacementEndpointIdempotencyReplay(t *testing.T) {
 		t.Fatalf("different request %d", status)
 	}
 }
+
+func TestDiscoveryAndReplacementHandlersRejectInvalidInputs(t *testing.T) {
+	store := &replacementControllerStore{newControllerStore()}
+	server := NewServer(service.NewPayments(store, &controllerChain{}, 31337, 2), nil, nil)
+	ctx := tenancy.WithPrincipal(context.Background(), tenancy.Principal{Scope: tenancy.Scope{AccountID: uuid.New()}, Secret: true})
+	invalidHint := &DiscoveryHintInput{ID: "invalid"}
+	if _, err := server.submitDiscoveryHint(ctx, invalidHint); err == nil {
+		t.Fatal("invalid hint ID accepted")
+	}
+	invalidHint.ID = uuid.NewString()
+	invalidHint.Body.TransactionHash = "invalid"
+	if _, err := server.submitDiscoveryHint(ctx, invalidHint); err == nil {
+		t.Fatal("invalid hint hash accepted")
+	}
+	invalidReplacement := &SubmitInput{ID: "invalid"}
+	if _, err := server.suggestReplacement(ctx, invalidReplacement); err == nil {
+		t.Fatal("invalid replacement ID accepted")
+	}
+	invalidReplacement.ID = uuid.NewString()
+	invalidReplacement.Body.TransactionHash = "invalid"
+	if _, err := server.suggestReplacement(ctx, invalidReplacement); err == nil {
+		t.Fatal("invalid replacement hash accepted")
+	}
+	if _, err := server.suggestReplacement(context.Background(), invalidReplacement); err == nil {
+		t.Fatal("unauthenticated replacement accepted")
+	}
+}

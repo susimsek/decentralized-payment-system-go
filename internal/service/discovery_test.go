@@ -12,6 +12,7 @@ import (
 	"github.com/susimsek/decentralized-payment-system-go/internal/chain"
 	"github.com/susimsek/decentralized-payment-system-go/internal/checkpoint"
 	"github.com/susimsek/decentralized-payment-system-go/internal/entity"
+	"gorm.io/gorm"
 )
 
 type discoveryTestChain struct {
@@ -295,5 +296,107 @@ func TestDiscoveryHintRejectsInvalidHashAndMissingStore(t *testing.T) {
 	}
 	if err := svc.SubmitDiscoveryHint(context.Background(), uuid.New(), "0x"+strings.Repeat("a", 64)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing payment hint: %v", err)
+	}
+}
+
+type failingDiscoveryStore struct {
+	*paymentStore
+	hintErr    error
+	depositErr error
+}
+
+func (s *failingDiscoveryStore) SetDiscoveryHint(context.Context, uuid.UUID, string) (entity.Payment, error) {
+	return entity.Payment{}, s.hintErr
+}
+
+func (s *failingDiscoveryStore) ListDeposits(context.Context, uuid.UUID, int, int) ([]entity.PaymentDeposit, error) {
+	return nil, s.depositErr
+}
+
+func TestDiscoveryHintAndDepositDependencyErrors(t *testing.T) {
+	id := uuid.New()
+	address := testRecipient
+	base := newPaymentStore()
+	base.payments[id] = entity.Payment{ID: id, DepositAddress: &address}
+	failure := errors.New("database unavailable")
+	store := &failingDiscoveryStore{paymentStore: base, hintErr: failure, depositErr: failure}
+	service := NewPayments(store, &chainClient{}, 31337, 2)
+	hash := "0x" + strings.Repeat("a", 64)
+	if err := service.SubmitDiscoveryHint(context.Background(), id, hash); !errors.Is(err, failure) {
+		t.Fatalf("hint error = %v", err)
+	}
+	store.hintErr = gorm.ErrRecordNotFound
+	if err := service.SubmitDiscoveryHint(context.Background(), id, hash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing hint target = %v", err)
+	}
+	if _, err := service.ListDeposits(context.Background(), id, 20, 0); !errors.Is(err, failure) {
+		t.Fatalf("deposit error = %v", err)
+	}
+	withoutReader := NewPayments(base, &chainClient{}, 31337, 2)
+	if _, err := withoutReader.ListDeposits(context.Background(), id, 20, 0); err == nil {
+		t.Fatal("missing deposit reader accepted")
+	}
+}
+
+func TestDiscoveryScanDefersOnChainFailure(t *testing.T) {
+	failure := errors.New("chain unavailable")
+	deferFailure := errors.New("cannot defer")
+	store := &discoveryTestStore{paymentStore: newPaymentStore(), deferErr: deferFailure}
+	client := &discoveryTestChain{chainClient: &chainClient{}, scanErr: failure}
+	service := NewPayments(store, client, 31337, 2)
+	next := uint64(1)
+	address := testRecipient
+	payment := entity.Payment{DepositAddress: &address, DiscoveryNextBlock: &next}
+	if _, err := service.scanPayment(context.Background(), store, client, payment); !errors.Is(err, failure) || !errors.Is(err, deferFailure) {
+		t.Fatalf("scan and defer errors = %v", err)
+	}
+	payment.DiscoveryNextBlock = nil
+	if _, err := service.scanPayment(context.Background(), store, client, payment); err == nil {
+		t.Fatal("missing cursor accepted")
+	}
+}
+
+func TestPrepareDiscoveryFailsClosedOnInvalidChainEvidence(t *testing.T) {
+	cfg := chain.ForwarderConfig{Factory: common.HexToAddress(testPayer)}
+	payment := entity.Payment{ID: uuid.New(), RecipientAddress: testRecipient}
+	withoutDiscovery := NewPayments(newPaymentStore(), &chainClient{}, 31337, 2)
+	if err := withoutDiscovery.prepareDiscovery(context.Background(), &payment); err != nil {
+		t.Fatal(err)
+	}
+	withoutDiscovery.SetDiscovery(cfg)
+	if err := withoutDiscovery.prepareDiscovery(context.Background(), &payment); err == nil {
+		t.Fatal("unsupported discovery client accepted")
+	}
+	failure := errors.New("provider unavailable")
+	client := &discoveryTestChain{chainClient: &chainClient{}, depositErr: failure}
+	svc := NewPayments(newPaymentStore(), client, 31337, 2)
+	svc.SetDiscovery(cfg)
+	if err := svc.prepareDiscovery(context.Background(), &payment); !errors.Is(err, failure) {
+		t.Fatalf("provider error = %v", err)
+	}
+	client.depositErr = nil
+	client.anchor = checkpoint.State{ChainID: 31337, Initialized: false}
+	if err := svc.prepareDiscovery(context.Background(), &payment); !errors.Is(err, checkpoint.ErrConcurrent) {
+		t.Fatalf("invalid anchor = %v", err)
+	}
+}
+
+func TestReconcileDiscoveryRejectsMissingDependencies(t *testing.T) {
+	svc := NewPayments(newPaymentStore(), &chainClient{}, 31337, 2)
+	if err := svc.reconcileDiscovery(context.Background()); err != nil {
+		t.Fatalf("disabled discovery = %v", err)
+	}
+	svc.SetDiscovery(chain.ForwarderConfig{Factory: common.HexToAddress(testPayer)})
+	if err := svc.reconcileDiscovery(context.Background()); err == nil {
+		t.Fatal("missing discovery store accepted")
+	}
+	store := &discoveryTestStore{paymentStore: newPaymentStore()}
+	svc = NewPayments(store, &chainClient{}, 31337, 2)
+	if err := svc.reconcileDiscovery(context.Background()); err != nil {
+		t.Fatalf("empty batch = %v", err)
+	}
+	store.pending = []entity.Payment{{ID: uuid.New()}}
+	if err := svc.reconcileDiscovery(context.Background()); err == nil {
+		t.Fatal("missing discovery chain accepted")
 	}
 }
