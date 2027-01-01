@@ -48,17 +48,22 @@ func TestReferenceBearerAuthentication(t *testing.T) {
 			if res.StatusCode != tc.status {
 				t.Fatalf("status = %d, want %d", res.StatusCode, tc.status)
 			}
-			if tc.code != "" {
-				var problem Problem
-				if err := json.NewDecoder(res.Body).Decode(&problem); err != nil || problem.Code != tc.code {
-					t.Fatalf("problem = %#v, error = %v", problem, err)
-				}
-				return
-			}
-			var payment PaymentResponse
-			if err := json.NewDecoder(res.Body).Decode(&payment); err != nil || payment.ID != id {
-				t.Fatalf("payment = %#v, error = %v", payment, err)
-			}
+			assertReferenceAuthResponse(t, res, tc.code, id)
 		})
+	}
+}
+
+func assertReferenceAuthResponse(t *testing.T, res *http.Response, code string, id uuid.UUID) {
+	t.Helper()
+	if code != "" {
+		var problem Problem
+		if err := json.NewDecoder(res.Body).Decode(&problem); err != nil || problem.Code != code {
+			t.Fatalf("problem = %#v, error = %v", problem, err)
+		}
+		return
+	}
+	var payment PaymentResponse
+	if err := json.NewDecoder(res.Body).Decode(&payment); err != nil || payment.ID != id {
+		t.Fatalf("payment = %#v, error = %v", payment, err)
 	}
 }

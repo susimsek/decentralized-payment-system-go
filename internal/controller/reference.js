@@ -5,7 +5,7 @@
   function addOperationSummaries() {
     document.querySelectorAll('.endpoints-card a.endpoint').forEach((link) => {
       if (link.querySelector('.reference-endpoint-summary')) return;
-      const match = link.getAttribute('href')?.match(/^#tag\/[^/]+\/(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)(\/.*)$/i);
+      const match = /^#tag\/[^/]+\/(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)(\/.*)$/i.exec(link.getAttribute('href') || '');
       if (!match) return;
       const method = match[1].toUpperCase();
       const path = decodeURIComponent(match[2]);
@@ -21,7 +21,7 @@
   }
 
   fetch(new URL('openapi.json', document.baseURI))
-    .then((response) => response.ok ? response.json() : Promise.reject())
+    .then((response) => response.ok ? response.json() : Promise.reject(new Error('OpenAPI document unavailable')))
     .then((spec) => {
       Object.entries(spec.paths || {}).forEach(([path, operations]) => {
         Object.entries(operations).forEach(([method, operation]) => {

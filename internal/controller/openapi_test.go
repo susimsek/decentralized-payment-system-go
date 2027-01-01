@@ -166,6 +166,25 @@ func TestOpenAPIOperationErrorDescriptions(t *testing.T) {
 	}
 }
 
+type exampleResponse struct {
+	Ref     string `json:"$ref"`
+	Content map[string]struct {
+		Example  map[string]any `json:"example"`
+		Examples map[string]struct {
+			Value map[string]any `json:"value"`
+		} `json:"examples"`
+	} `json:"content"`
+}
+
+type errorExampleDocument struct {
+	Paths map[string]map[string]struct {
+		Responses map[string]exampleResponse `json:"responses"`
+	} `json:"paths"`
+	Components struct {
+		Responses map[string]exampleResponse `json:"responses"`
+	} `json:"components"`
+}
+
 func TestOpenAPIErrorResponsesHaveRealisticExamples(t *testing.T) {
 	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
@@ -173,65 +192,60 @@ func TestOpenAPIErrorResponsesHaveRealisticExamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	type exampleResponse struct {
-		Ref     string `json:"$ref"`
-		Content map[string]struct {
-			Example  map[string]any `json:"example"`
-			Examples map[string]struct {
-				Value map[string]any `json:"value"`
-			} `json:"examples"`
-		} `json:"content"`
-	}
-	var doc struct {
-		Paths map[string]map[string]struct {
-			Responses map[string]exampleResponse `json:"responses"`
-		} `json:"paths"`
-		Components struct {
-			Responses map[string]exampleResponse `json:"responses"`
-		} `json:"components"`
-	}
+
+	var doc errorExampleDocument
 	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
 	for path, methods := range doc.Paths {
 		for method, operation := range methods {
 			for status, response := range operation.Responses {
-				if status != "default" && (len(status) != 3 || status[0] < '4') {
-					continue
-				}
-				if name, ok := strings.CutPrefix(response.Ref, "#/components/responses/"); ok {
-					response = doc.Components.Responses[name]
-				}
-				media := response.Content[problemMediaType]
-				examples := []map[string]any{}
-				if media.Example != nil {
-					examples = append(examples, media.Example)
-				}
-				for _, example := range media.Examples {
-					examples = append(examples, example.Value)
-				}
-				if len(examples) == 0 {
-					t.Errorf("%s %s %s has no Problem example", method, path, status)
-				}
-				for _, example := range examples {
-					wantStatus := status
-					if status == "default" {
-						wantStatus = "500"
-					}
-					if fmt.Sprint(example["status"]) != wantStatus || example["type"] != "about:blank" {
-						t.Errorf("%s %s %s invalid example: %#v", method, path, status, example)
-					}
-					for _, field := range []string{"code", "title", "detail", "timestamp"} {
-						if value, ok := example[field].(string); !ok || value == "" {
-							t.Errorf("%s %s %s missing example %s: %#v", method, path, status, field, example)
-						}
-					}
-					if _, extra := example["additionalProperty"]; extra {
-						t.Errorf("%s %s %s has a placeholder property", method, path, status)
-					}
-				}
+				checkProblemExamples(t, doc, path, method, status, response)
 			}
 		}
+	}
+}
+
+func checkProblemExamples(t *testing.T, doc errorExampleDocument, path, method, status string, response exampleResponse) {
+	t.Helper()
+	if status != "default" && (len(status) != 3 || status[0] < '4') {
+		return
+	}
+	if name, ok := strings.CutPrefix(response.Ref, "#/components/responses/"); ok {
+		response = doc.Components.Responses[name]
+	}
+	media := response.Content[problemMediaType]
+	examples := []map[string]any{}
+	if media.Example != nil {
+		examples = append(examples, media.Example)
+	}
+	for _, example := range media.Examples {
+		examples = append(examples, example.Value)
+	}
+	if len(examples) == 0 {
+		t.Errorf("%s %s %s has no Problem example", method, path, status)
+	}
+	for _, example := range examples {
+		checkProblemExample(t, path, method, status, example)
+	}
+}
+
+func checkProblemExample(t *testing.T, path, method, status string, example map[string]any) {
+	t.Helper()
+	wantStatus := status
+	if status == "default" {
+		wantStatus = "500"
+	}
+	if fmt.Sprint(example["status"]) != wantStatus || example["type"] != "about:blank" {
+		t.Errorf("%s %s %s invalid example: %#v", method, path, status, example)
+	}
+	for _, field := range []string{"code", "title", "detail", "timestamp"} {
+		if value, ok := example[field].(string); !ok || value == "" {
+			t.Errorf("%s %s %s missing example %s: %#v", method, path, status, field, example)
+		}
+	}
+	if _, extra := example["additionalProperty"]; extra {
+		t.Errorf("%s %s %s has a placeholder property", method, path, status)
 	}
 }
 
@@ -297,6 +311,25 @@ func TestOpenAPIPaymentFieldDescriptions(t *testing.T) {
 	}
 }
 
+type requestExampleDocument struct {
+	Paths map[string]map[string]struct {
+		RequestBody struct {
+			Content map[string]struct {
+				Example map[string]any `json:"example"`
+				Schema  struct {
+					Ref string `json:"$ref"`
+				} `json:"schema"`
+			} `json:"content"`
+		} `json:"requestBody"`
+	} `json:"paths"`
+	Components struct {
+		Schemas map[string]struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		} `json:"schemas"`
+	} `json:"components"`
+}
+
 func TestOpenAPIRequestExamplesMatchBodySchemas(t *testing.T) {
 	server := newTestServer(nil, controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
@@ -304,53 +337,41 @@ func TestOpenAPIRequestExamplesMatchBodySchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	var doc struct {
-		Paths map[string]map[string]struct {
-			RequestBody struct {
-				Content map[string]struct {
-					Example map[string]any `json:"example"`
-					Schema  struct {
-						Ref string `json:"$ref"`
-					} `json:"schema"`
-				} `json:"content"`
-			} `json:"requestBody"`
-		} `json:"paths"`
-		Components struct {
-			Schemas map[string]struct {
-				Properties map[string]json.RawMessage `json:"properties"`
-				Required   []string                   `json:"required"`
-			} `json:"schemas"`
-		} `json:"components"`
-	}
+	var doc requestExampleDocument
 	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
 	for path, methods := range doc.Paths {
-		for method, operation := range methods {
-			media, ok := operation.RequestBody.Content["application/json"]
-			if !ok {
-				continue
-			}
-			if len(media.Example) == 0 {
-				t.Errorf("%s %s has no request example", method, path)
-				continue
-			}
-			name := strings.TrimPrefix(media.Schema.Ref, "#/components/schemas/")
-			schema, ok := doc.Components.Schemas[name]
-			if !ok {
-				t.Errorf("%s %s has an unresolved request schema %q", method, path, media.Schema.Ref)
-				continue
-			}
-			for field := range media.Example {
-				if _, ok := schema.Properties[field]; !ok {
-					t.Errorf("%s %s example includes undocumented field %q", method, path, field)
-				}
-			}
-			for _, field := range schema.Required {
-				if _, ok := media.Example[field]; !ok {
-					t.Errorf("%s %s example omits required field %q", method, path, field)
-				}
-			}
+		for method := range methods {
+			checkRequestExample(t, doc, path, method)
+		}
+	}
+}
+
+func checkRequestExample(t *testing.T, doc requestExampleDocument, path, method string) {
+	t.Helper()
+	media, ok := doc.Paths[path][method].RequestBody.Content["application/json"]
+	if !ok {
+		return
+	}
+	if len(media.Example) == 0 {
+		t.Errorf("%s %s has no request example", method, path)
+		return
+	}
+	name := strings.TrimPrefix(media.Schema.Ref, "#/components/schemas/")
+	schema, ok := doc.Components.Schemas[name]
+	if !ok {
+		t.Errorf("%s %s has an unresolved request schema %q", method, path, media.Schema.Ref)
+		return
+	}
+	for field := range media.Example {
+		if _, ok := schema.Properties[field]; !ok {
+			t.Errorf("%s %s example includes undocumented field %q", method, path, field)
+		}
+	}
+	for _, field := range schema.Required {
+		if _, ok := media.Example[field]; !ok {
+			t.Errorf("%s %s example omits required field %q", method, path, field)
 		}
 	}
 }
@@ -381,6 +402,22 @@ func TestOpenAPIPaymentExampleMatchesPendingState(t *testing.T) {
 	}
 }
 
+type defaultProblemDocument struct {
+	Paths map[string]map[string]struct {
+		Responses map[string]json.RawMessage `json:"responses"`
+	} `json:"paths"`
+	Components struct {
+		Responses map[string]struct {
+			Content map[string]struct {
+				Schema struct {
+					Ref string `json:"$ref"`
+				} `json:"schema"`
+			} `json:"content"`
+		} `json:"responses"`
+		Schemas map[string]json.RawMessage `json:"schemas"`
+	} `json:"components"`
+}
+
 func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
@@ -391,21 +428,7 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("OpenAPI status = %d", response.StatusCode)
 	}
-	var doc struct {
-		Paths map[string]map[string]struct {
-			Responses map[string]json.RawMessage `json:"responses"`
-		} `json:"paths"`
-		Components struct {
-			Responses map[string]struct {
-				Content map[string]struct {
-					Schema struct {
-						Ref string `json:"$ref"`
-					} `json:"schema"`
-				} `json:"content"`
-			} `json:"responses"`
-			Schemas map[string]json.RawMessage `json:"schemas"`
-		} `json:"components"`
-	}
+	var doc defaultProblemDocument
 	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
@@ -438,26 +461,32 @@ func TestOpenAPIDocumentsSharedDefaultProblem(t *testing.T) {
 		}
 	}
 	for path, methods := range doc.Paths {
-		for method, operation := range methods {
-			if _, exists := operation.Responses["500"]; exists {
-				t.Errorf("%s %s has a redundant 500 response", method, path)
-			}
-			if len(operation.Responses["default"]) == 0 {
-				t.Errorf("%s %s is missing its default response", method, path)
-			}
-			if raw, exists := operation.Responses["503"]; exists {
-				var unavailable struct {
-					Headers map[string]json.RawMessage `json:"headers"`
-				}
-				if err := json.Unmarshal(raw, &unavailable); err != nil || len(unavailable.Headers["Retry-After"]) == 0 {
-					t.Errorf("%s %s 503 missing Retry-After: %s", method, path, raw)
-				}
-			}
+		for method := range methods {
+			checkDefaultResponses(t, doc, path, method)
 		}
 	}
 	media := doc.Components.Responses["Problem"].Content["application/problem+json"]
 	if media.Schema.Ref != "#/components/schemas/Problem" || len(doc.Components.Schemas["Problem"]) == 0 {
 		t.Fatalf("shared Problem Details schema not registered: %#v", media.Schema)
+	}
+}
+
+func checkDefaultResponses(t *testing.T, doc defaultProblemDocument, path, method string) {
+	t.Helper()
+	responses := doc.Paths[path][method].Responses
+	if _, exists := responses["500"]; exists {
+		t.Errorf("%s %s has a redundant 500 response", method, path)
+	}
+	if len(responses["default"]) == 0 {
+		t.Errorf("%s %s is missing its default response", method, path)
+	}
+	if raw, exists := responses["503"]; exists {
+		var unavailable struct {
+			Headers map[string]json.RawMessage `json:"headers"`
+		}
+		if err := json.Unmarshal(raw, &unavailable); err != nil || len(unavailable.Headers["Retry-After"]) == 0 {
+			t.Errorf("%s %s 503 missing Retry-After: %s", method, path, raw)
+		}
 	}
 }
 
@@ -568,6 +597,19 @@ func TestOpenAPIDocumentsRequestIDOnResponses(t *testing.T) {
 	}
 }
 
+type idempotencyDocument struct {
+	Paths map[string]map[string]struct {
+		Parameters []struct {
+			Name, In, Description string
+			Required              bool
+			Schema                struct{ Description string } `json:"schema"`
+		} `json:"parameters"`
+		Responses map[string]struct {
+			Headers map[string]json.RawMessage `json:"headers"`
+		} `json:"responses"`
+	} `json:"paths"`
+}
+
 func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 	server := newTestServer(service.NewPayments(newControllerStore(), &controllerChain{}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil })
 	response, err := server.Handler().Test(httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
@@ -575,38 +617,33 @@ func TestOpenAPIDocumentsOptionalIdempotencyAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	var doc struct {
-		Paths map[string]map[string]struct {
-			Parameters []struct {
-				Name, In, Description string
-				Required              bool
-				Schema                struct{ Description string } `json:"schema"`
-			} `json:"parameters"`
-			Responses map[string]struct {
-				Headers map[string]json.RawMessage `json:"headers"`
-			} `json:"responses"`
-		} `json:"paths"`
-	}
+	var doc idempotencyDocument
 	if err := json.NewDecoder(response.Body).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
 	for _, route := range []struct{ path, status string }{{"/v1/payments", "201"}, {"/v1/payments/{id}/transaction", "200"}, {"/v1/api_keys", "200"}, {"/v1/api_keys/{id}/roll", "200"}} {
-		op := doc.Paths[route.path]["post"]
-		found := false
-		for _, param := range op.Parameters {
-			if param.Name == "Idempotency-Key" && param.In == "header" {
-				found = true
-				if param.Required {
-					t.Errorf("%s key is required", route.path)
-				}
-				if param.Schema.Description != "" && strings.Contains(param.Description, param.Schema.Description) {
-					t.Errorf("%s key description is duplicated in its schema", route.path)
-				}
-			}
+		checkIdempotencyDocumentation(t, doc, route.path, route.status)
+	}
+}
+
+func checkIdempotencyDocumentation(t *testing.T, doc idempotencyDocument, path, status string) {
+	t.Helper()
+	op := doc.Paths[path]["post"]
+	found := false
+	for _, param := range op.Parameters {
+		if param.Name != "Idempotency-Key" || param.In != "header" {
+			continue
 		}
-		if !found || len(op.Responses[route.status].Headers["Idempotent-Replayed"]) == 0 {
-			t.Errorf("%s missing idempotency documentation", route.path)
+		found = true
+		if param.Required {
+			t.Errorf("%s key is required", path)
 		}
+		if param.Schema.Description != "" && strings.Contains(param.Description, param.Schema.Description) {
+			t.Errorf("%s key description is duplicated in its schema", path)
+		}
+	}
+	if !found || len(op.Responses[status].Headers["Idempotent-Replayed"]) == 0 {
+		t.Errorf("%s missing idempotency documentation", path)
 	}
 }
 

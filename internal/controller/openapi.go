@@ -332,6 +332,8 @@ const (
 	problemTypeBlank        = "about:blank"
 	problemExampleTimestamp = "2026-12-10T18:30:00Z"
 	problemMessagePrefix    = "error."
+	problemTitleSuffix      = ".title"
+	idempotencyBadRequest   = "BAD_REQUEST or IDEMPOTENCY_KEY_REUSED."
 )
 
 var commonProblemResponses = map[string]struct {
@@ -392,15 +394,15 @@ var operationErrorDescriptions = map[string]map[string]string{
 	"submitPaymentTransaction":  {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, CHAIN_FROZEN, PAYMENT_EXPIRED, PAYMENT_UNEXPECTED_STATE, TRANSACTION_NOT_FOUND, or TRANSACTION_ALREADY_USED.", "503": "SERVICE_UNAVAILABLE or CHAIN_UNAVAILABLE. Retry after the indicated delay."},
 	"submitDiscoveryHint":       {"400": "BAD_REQUEST or PAYMENT_UNEXPECTED_STATE."},
 	"suggestPaymentReplacement": {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, PAYMENT_UNEXPECTED_STATE, or TRANSACTION_ALREADY_USED."},
-	"createAPIKey":              {"400": "BAD_REQUEST or IDEMPOTENCY_KEY_REUSED."},
+	"createAPIKey":              {"400": idempotencyBadRequest},
 	"rollAPIKey":                {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, or API_KEY_INACTIVE."},
 	"revokeAPIKey":              {"400": "BAD_REQUEST or LAST_API_KEY."},
 	"createTreasuryChallenge":   {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, or TREASURY_CHALLENGE_INVALID."},
 	"submitTreasury":            {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, CHAIN_FROZEN, TREASURY_CHALLENGE_INVALID, TREASURY_CHALLENGE_EXPIRED, TREASURY_CHALLENGE_USED, TREASURY_PROOF_INVALID, TREASURY_CHANGE_PENDING, or TREASURY_UNCHANGED."},
 	"cancelTreasury":            {"400": "BAD_REQUEST, IDEMPOTENCY_KEY_REUSED, or TREASURY_UNEXPECTED_STATE."},
-	"operatorCreateAccount":     {"400": "BAD_REQUEST or IDEMPOTENCY_KEY_REUSED."},
-	"operatorUpdateAccount":     {"400": "BAD_REQUEST or IDEMPOTENCY_KEY_REUSED."},
-	"operatorRecoverKey":        {"400": "BAD_REQUEST or IDEMPOTENCY_KEY_REUSED."},
+	"operatorCreateAccount":     {"400": idempotencyBadRequest},
+	"operatorUpdateAccount":     {"400": idempotencyBadRequest},
+	"operatorRecoverKey":        {"400": idempotencyBadRequest},
 }
 
 // addDefaultProblem documents application errors that do not have a status-specific response.
@@ -447,46 +449,50 @@ func problemExample(status int, code string) map[string]any {
 
 func addProblemExamples(openapi *huma.OpenAPI, operation *huma.Operation) {
 	for status, response := range operation.Responses {
-		if response == nil {
-			continue
-		}
-		if response.Ref != "" {
-			name, ok := strings.CutPrefix(response.Ref, "#/components/responses/")
-			if !ok {
-				continue
-			}
-			response = openapi.Components.Responses[name]
-			if response == nil {
-				continue
-			}
-		}
-		media := response.Content[problemMediaType]
-		if !isStandardProblemMedia(media) {
-			continue
-		}
-		statusCode, code := exampleStatus(status)
-		if statusCode == 0 {
-			continue
-		}
-		if status == "400" && operationErrorDescriptions[operation.OperationID][status] != "" {
-			media.Examples = describedProblemExamples(statusCode, operationErrorDescriptions[operation.OperationID][status])
-			continue
-		}
-		if status == "503" && strings.Contains(operationErrorDescriptions[operation.OperationID][status], "CHAIN_UNAVAILABLE") {
-			media.Examples = map[string]*huma.Example{
-				"SERVICE_UNAVAILABLE": {Summary: "Service unavailable", Value: problemExample(statusCode, code)},
-				"CHAIN_UNAVAILABLE":   {Summary: "Payment network unavailable", Value: problemExample(statusCode, "CHAIN_UNAVAILABLE")},
-			}
-			continue
-		}
-		media.Example = problemExample(statusCode, code)
+		addProblemExample(openapi, operation, status, response)
 	}
+}
+
+func addProblemExample(openapi *huma.OpenAPI, operation *huma.Operation, status string, response *huma.Response) {
+	if response == nil {
+		return
+	}
+	if response.Ref != "" {
+		name, ok := strings.CutPrefix(response.Ref, "#/components/responses/")
+		if !ok {
+			return
+		}
+		response = openapi.Components.Responses[name]
+		if response == nil {
+			return
+		}
+	}
+	media := response.Content[problemMediaType]
+	if !isStandardProblemMedia(media) {
+		return
+	}
+	statusCode, code := exampleStatus(status)
+	if statusCode == 0 {
+		return
+	}
+	if status == "400" && operationErrorDescriptions[operation.OperationID][status] != "" {
+		media.Examples = describedProblemExamples(statusCode, operationErrorDescriptions[operation.OperationID][status])
+		return
+	}
+	if status == "503" && strings.Contains(operationErrorDescriptions[operation.OperationID][status], "CHAIN_UNAVAILABLE") {
+		media.Examples = map[string]*huma.Example{
+			"SERVICE_UNAVAILABLE": {Summary: "Service unavailable", Value: problemExample(statusCode, code)},
+			"CHAIN_UNAVAILABLE":   {Summary: "Payment network unavailable", Value: problemExample(statusCode, "CHAIN_UNAVAILABLE")},
+		}
+		return
+	}
+	media.Example = problemExample(statusCode, code)
 }
 
 func describedProblemExamples(status int, description string) map[string]*huma.Example {
 	examples := make(map[string]*huma.Example)
 	for _, code := range strings.FieldsFunc(description, func(r rune) bool { return r == ' ' || r == ',' || r == '.' }) {
-		key := problemMessagePrefix + code + ".title"
+		key := problemMessagePrefix + code + problemTitleSuffix
 		if !strings.Contains(code, "_") || message.Text("en", key) == key {
 			continue
 		}
@@ -539,28 +545,32 @@ func customizeProblemResponse(openapi *huma.OpenAPI, operation *huma.Operation, 
 	if response.Description != http.StatusText(common.status) || len(response.Content) != 1 || !isStandardProblemMedia(response.Content[problemMediaType]) {
 		return
 	}
+	shareProblemResponse(openapi, operation, code, response, common.name, common.description)
+}
+
+func shareProblemResponse(openapi *huma.OpenAPI, operation *huma.Operation, code string, response *huma.Response, name, description string) {
 	operator := false
 	if code == "401" {
 		for _, security := range operation.Security {
 			if _, ok := security["operatorSignature"]; ok {
 				operator = true
-				common.name = "OperatorUnauthorized"
+				name = "OperatorUnauthorized"
 				break
 			}
 		}
 	}
 	// Share only Huma's standard generated response; keep custom responses intact.
-	if _, exists := openapi.Components.Responses[common.name]; !exists {
-		shared := &huma.Response{Description: common.description, Content: response.Content}
+	if _, exists := openapi.Components.Responses[name]; !exists {
+		shared := &huma.Response{Description: description, Content: response.Content}
 		if code == "401" {
 			media := *response.Content[problemMediaType]
 			media.Examples = authenticationExamples(operator)
 			shared.Content = map[string]*huma.MediaType{problemMediaType: &media}
 		}
 		addRequestIDHeader(shared)
-		openapi.Components.Responses[common.name] = shared
+		openapi.Components.Responses[name] = shared
 	}
-	operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
+	operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + name}
 }
 
 func responseStatus(code string) int {
@@ -594,6 +604,13 @@ func addIdempotencyHeaders(operation *huma.Operation) {
 	if operation.OperationID != "createPayment" && operation.OperationID != "submitPaymentTransaction" && operation.OperationID != "suggestPaymentReplacement" && operation.OperationID != "createAPIKey" && operation.OperationID != "rollAPIKey" && operation.OperationID != "createTreasuryChallenge" && operation.OperationID != "submitTreasury" && operation.OperationID != "cancelTreasury" && operation.OperationID != "operatorCreateAccount" && operation.OperationID != "operatorUpdateAccount" && operation.OperationID != "operatorRecoverKey" {
 		return
 	}
+	addIdempotencyParameterDescription(operation)
+	for _, code := range []string{"200", "201", "409"} {
+		addReplayHeader(operation, code)
+	}
+}
+
+func addIdempotencyParameterDescription(operation *huma.Operation) {
 	for _, parameter := range operation.Parameters {
 		if parameter != nil && strings.EqualFold(parameter.Name, "Idempotency-Key") {
 			if parameter.Schema != nil && parameter.Schema.Description == parameter.Description {
@@ -602,20 +619,21 @@ func addIdempotencyHeaders(operation *huma.Operation) {
 			parameter.Description = strings.TrimSpace(parameter.Description + " Executed business errors replay for 24 hours; input validation, authorization, rate limits and temporary unavailability are not stored. Replayed errors retain their original language.")
 		}
 	}
-	for _, code := range []string{"200", "201", "409"} {
-		response := operation.Responses[code]
-		if response == nil || response.Ref != "" {
-			continue
-		}
-		if response.Headers == nil {
-			response.Headers = make(map[string]*huma.Param)
-		}
-		description := "True when the stored first response is replayed."
-		if operation.OperationID == "createAPIKey" || operation.OperationID == "rollAPIKey" || operation.OperationID == "operatorCreateAccount" || operation.OperationID == "operatorUpdateAccount" || operation.OperationID == "operatorRecoverKey" {
-			description = "True when the stored response is replayed; the secret is omitted."
-		}
-		response.Headers["Idempotent-Replayed"] = &huma.Param{Description: description, Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
+}
+
+func addReplayHeader(operation *huma.Operation, code string) {
+	response := operation.Responses[code]
+	if response == nil || response.Ref != "" {
+		return
 	}
+	if response.Headers == nil {
+		response.Headers = make(map[string]*huma.Param)
+	}
+	description := "True when the stored first response is replayed."
+	if operation.OperationID == "createAPIKey" || operation.OperationID == "rollAPIKey" || operation.OperationID == "operatorCreateAccount" || operation.OperationID == "operatorUpdateAccount" || operation.OperationID == "operatorRecoverKey" {
+		description = "True when the stored response is replayed; the secret is omitted."
+	}
+	response.Headers["Idempotent-Replayed"] = &huma.Param{Description: description, Schema: &huma.Schema{Type: "string", Enum: []any{"true"}}}
 }
 
 func isStandardProblemMedia(media *huma.MediaType) bool {
@@ -664,8 +682,8 @@ func authenticationExamples(operator bool) map[string]*huma.Example {
 		codes = []string{"SIGNATURE_INVALID", "SIGNATURE_REPLAYED"}
 	}
 	for _, code := range codes {
-		examples[code] = &huma.Example{Summary: message.Text("en", problemMessagePrefix+code+".title"), Value: map[string]any{
-			"type": problemTypeBlank, "title": message.Text("en", problemMessagePrefix+code+".title"), "status": http.StatusUnauthorized,
+		examples[code] = &huma.Example{Summary: message.Text("en", problemMessagePrefix+code+problemTitleSuffix), Value: map[string]any{
+			"type": problemTypeBlank, "title": message.Text("en", problemMessagePrefix+code+problemTitleSuffix), "status": http.StatusUnauthorized,
 			"detail": message.Text("en", problemMessagePrefix+code+".detail"), "code": code, "timestamp": problemExampleTimestamp,
 		}}
 	}
