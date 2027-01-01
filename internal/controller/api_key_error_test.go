@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 	"github.com/susimsek/decentralized-payment-system-go/internal/tenancy"
 )
@@ -35,6 +36,8 @@ func (f credentialFixture) Authenticate(ctx context.Context, raw string) (tenanc
 	return tenancy.Authenticate(ctx, f, raw, func() time.Time { return f.now })
 }
 
+type apiKeyErrorCase struct{ name, auth, code, enTitle, enDetail, trTitle, trDetail, challenge string }
+
 func TestAPIKeyErrorCodesAndLocalization(t *testing.T) {
 	now := time.Now()
 	expiredAt := now.Add(-time.Second)
@@ -55,7 +58,7 @@ func TestAPIKeyErrorCodesAndLocalization(t *testing.T) {
 	revokedCredential.Revoked = true
 	fixture := credentialFixture{now: now, keys: map[[32]byte]tenancy.Credential{tenancy.KeyHash(expired): credential, tenancy.KeyHash(revoked): revokedCredential}}
 	app := NewServer(nil, fixture, func(context.Context) error { return nil }).Handler()
-	cases := []struct{ name, auth, code, enTitle, enDetail, trTitle, trDetail, challenge string }{
+	cases := []apiKeyErrorCase{
 		{"missing", "", "API_KEY_MISSING", "API Key Missing", "A Bearer API key is required.", "API Anahtarı Eksik", "Bearer API anahtarı gereklidir.", `Bearer realm="Restricted"`},
 		{"wrong scheme", "Basic abc", "API_KEY_MISSING", "API Key Missing", "A Bearer API key is required.", "API Anahtarı Eksik", "Bearer API anahtarı gereklidir.", `Bearer realm="Restricted"`},
 		{"malformed", "Bearer invalid token", "API_KEY_INVALID", "API Key Invalid", "The API key is invalid or revoked.", "API Anahtarı Geçersiz", "API anahtarı geçersiz veya iptal edilmiş.", `Bearer realm="Restricted", error="invalid_token"`},
@@ -66,36 +69,41 @@ func TestAPIKeyErrorCodesAndLocalization(t *testing.T) {
 	for _, tc := range cases {
 		for _, locale := range []string{"en", "tr"} {
 			t.Run(tc.name+"/"+locale, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodGet, "/v1/payments/"+uuid.NewString(), nil)
-				req.Header.Set("Accept-Language", locale)
-				if tc.auth != "" {
-					req.Header.Set("Authorization", tc.auth)
-				}
-				res, err := app.Test(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = res.Body.Close() }()
-				body, err := io.ReadAll(res.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var problem Problem
-				if err := json.Unmarshal(body, &problem); err != nil {
-					t.Fatal(err)
-				}
-				title, detail := tc.enTitle, tc.enDetail
-				if locale == "tr" {
-					title, detail = tc.trTitle, tc.trDetail
-				}
-				if res.StatusCode != 401 || problem.Status != 401 || problem.Type != "about:blank" || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || !strings.HasPrefix(res.Header.Get("Content-Type"), "application/problem+json") || res.Header.Get("WWW-Authenticate") != tc.challenge {
-					t.Fatalf("problem=%#v headers=%#v", problem, res.Header)
-				}
-				if tc.auth != "" && strings.Contains(string(body), tc.auth) {
-					t.Fatal("response contains authorization header")
-				}
+				assertAPIKeyError(t, app, tc, locale)
 			})
 		}
+	}
+}
+
+func assertAPIKeyError(t *testing.T, app *fiber.App, tc apiKeyErrorCase, locale string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v1/payments/"+uuid.NewString(), nil)
+	req.Header.Set("Accept-Language", locale)
+	if tc.auth != "" {
+		req.Header.Set("Authorization", tc.auth)
+	}
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var problem Problem
+	if err := json.Unmarshal(body, &problem); err != nil {
+		t.Fatal(err)
+	}
+	title, detail := tc.enTitle, tc.enDetail
+	if locale == "tr" {
+		title, detail = tc.trTitle, tc.trDetail
+	}
+	if res.StatusCode != 401 || problem.Status != 401 || problem.Type != "about:blank" || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || !strings.HasPrefix(res.Header.Get("Content-Type"), "application/problem+json") || res.Header.Get("WWW-Authenticate") != tc.challenge {
+		t.Fatalf("problem=%#v headers=%#v", problem, res.Header)
+	}
+	if tc.auth != "" && strings.Contains(string(body), tc.auth) {
+		t.Fatal("response contains authorization header")
 	}
 }
 

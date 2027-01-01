@@ -23,7 +23,7 @@ type replacementStore interface {
 }
 
 type replacementChain interface {
-	VerifyReplacement(context.Context, string, string, string, string, string, uint64, uint64) (chain.ReplacementEvidence, error)
+	VerifyReplacement(context.Context, chain.ReplacementRequest) (chain.ReplacementEvidence, error)
 }
 
 // SuggestReplacement records one candidate for later two-provider verification.
@@ -69,7 +69,7 @@ func (s *Payments) reconcileReplacement(ctx context.Context, payment entity.Paym
 	if payment.DepositAddress != nil {
 		destination = *payment.DepositAddress
 	}
-	evidence, err := verifier.VerifyReplacement(ctx, *payment.TransactionHash, *payment.ReplacementHash, payment.PayerAddress, destination, payment.AmountWei, nonce, s.confirmations)
+	evidence, err := verifier.VerifyReplacement(ctx, chain.ReplacementRequest{Original: *payment.TransactionHash, Candidate: *payment.ReplacementHash, Payer: payment.PayerAddress, Recipient: destination, Amount: payment.AmountWei, Nonce: nonce, Confirmations: s.confirmations})
 	if err != nil {
 		return s.handleReconcileError(ctx, payment, err, started)
 	}

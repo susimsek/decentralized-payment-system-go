@@ -21,49 +21,56 @@ func (s duplicateTransactionStore) AttachTransaction(context.Context, uuid.UUID,
 	return gorm.ErrDuplicatedKey
 }
 
+type conflictCase struct {
+	name, code, enTitle, enDetail, trTitle, trDetail string
+	state                                            string
+	chainErr                                         error
+	duplicate                                        bool
+}
+
 func TestPaymentConflictResponses(t *testing.T) {
-	for _, tc := range []struct {
-		name, code, enTitle, enDetail, trTitle, trDetail string
-		state                                            string
-		chainErr                                         error
-		duplicate                                        bool
-	}{
+	for _, tc := range []conflictCase{
 		{"state", "PAYMENT_UNEXPECTED_STATE", "Payment State Invalid", "The payment's current state does not allow this operation.", "Ödeme Durumu Geçersiz", "Ödemenin mevcut durumu bu işleme izin vermiyor.", entity.PaymentConfirmed, nil, false},
 		{"not yet visible", "TRANSACTION_NOT_FOUND", "Transaction Not Found", "The transaction is not yet visible on the configured network. Retry after it is broadcast.", "İşlem Bulunamadı", "İşlem henüz yapılandırılmış ağda görünmüyor. Ağa gönderildikten sonra tekrar deneyin.", entity.PaymentPending, chain.ErrTransactionNotFound, false},
 		{"already used", "TRANSACTION_ALREADY_USED", "Transaction Already Used", "This transaction is already attached to a payment.", "İşlem Zaten Kullanılmış", "Bu işlem zaten bir ödemeye eklenmiş.", entity.PaymentPending, nil, true},
 	} {
 		for _, locale := range []string{"en", "tr"} {
 			t.Run(tc.name+"/"+locale, func(t *testing.T) {
-				id := uuid.New()
-				store := newControllerStore()
-				store.payments[id] = entity.Payment{ID: id, Status: tc.state}
-				var paymentStore service.PaymentStore = store
-				if tc.duplicate {
-					paymentStore = duplicateTransactionStore{store}
-				}
-				app := newTestServer(service.NewPayments(paymentStore, &controllerChain{err: tc.chainErr}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }).Handler()
-				request := httptest.NewRequest(http.MethodPost, "/v1/payments/"+id.String()+"/transaction", strings.NewReader(`{"transactionHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`))
-				request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
-				request.Header.Set("Content-Type", "application/json")
-				request.Header.Set("Accept-Language", locale)
-				response, err := app.Test(request)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = response.Body.Close() }()
-				var problem Problem
-				if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
-					t.Fatal(err)
-				}
-				title, detail := tc.enTitle, tc.enDetail
-				if locale == "tr" {
-					title, detail = tc.trTitle, tc.trDetail
-				}
-				if response.StatusCode != 400 || problem.Status != 400 || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || problem.Type != "about:blank" || !strings.HasPrefix(response.Header.Get("Content-Type"), "application/problem+json") {
-					t.Fatalf("status=%d problem=%+v", response.StatusCode, problem)
-				}
+				assertPaymentConflict(t, tc, locale)
 			})
 		}
+	}
+}
+
+func assertPaymentConflict(t *testing.T, tc conflictCase, locale string) {
+	t.Helper()
+	id := uuid.New()
+	store := newControllerStore()
+	store.payments[id] = entity.Payment{ID: id, Status: tc.state}
+	var paymentStore service.PaymentStore = store
+	if tc.duplicate {
+		paymentStore = duplicateTransactionStore{store}
+	}
+	app := newTestServer(service.NewPayments(paymentStore, &controllerChain{err: tc.chainErr}, 31337, 2), controllerAPIKey, func(context.Context) error { return nil }).Handler()
+	request := httptest.NewRequest(http.MethodPost, "/v1/payments/"+id.String()+"/transaction", strings.NewReader(`{"transactionHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`))
+	request.Header.Set("Authorization", "Bearer "+controllerAPIKey)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept-Language", locale)
+	response, err := app.Test(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var problem Problem
+	if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+		t.Fatal(err)
+	}
+	title, detail := tc.enTitle, tc.enDetail
+	if locale == "tr" {
+		title, detail = tc.trTitle, tc.trDetail
+	}
+	if response.StatusCode != 400 || problem.Status != 400 || problem.Code != tc.code || problem.Title != title || problem.Detail != detail || problem.Type != "about:blank" || !strings.HasPrefix(response.Header.Get("Content-Type"), "application/problem+json") {
+		t.Fatalf("status=%d problem=%+v", response.StatusCode, problem)
 	}
 }
 

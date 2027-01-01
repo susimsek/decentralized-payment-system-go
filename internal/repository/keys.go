@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,9 +99,7 @@ func (r *Credentials) ListKeys(ctx context.Context, limit int, after, before *uu
 		rows = rows[:limit]
 	}
 	if before != nil {
-		for left, right := 0, len(rows)-1; left < right; left, right = left+1, right-1 {
-			rows[left], rows[right] = rows[right], rows[left]
-		}
+		slices.Reverse(rows)
 	}
 	out := tenancy.KeyPage{Data: make([]tenancy.KeyView, 0, len(rows)), HasMore: more}
 	for _, row := range rows {

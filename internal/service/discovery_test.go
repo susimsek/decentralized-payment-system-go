@@ -150,8 +150,8 @@ type destinationReplacementChain struct {
 	recipient string
 }
 
-func (c *destinationReplacementChain) VerifyReplacement(_ context.Context, _, _, _, recipient, _ string, _, _ uint64) (chain.ReplacementEvidence, error) {
-	c.recipient = recipient
+func (c *destinationReplacementChain) VerifyReplacement(_ context.Context, request chain.ReplacementRequest) (chain.ReplacementEvidence, error) {
+	c.recipient = request.Recipient
 	return chain.ReplacementEvidence{Anchor: &checkpoint.State{Initialized: true}, Pays: true}, nil
 }
 

@@ -20,6 +20,12 @@ type ReplacementEvidence struct {
 	Anchor    *checkpoint.State
 }
 
+// ReplacementRequest describes the original transfer and its proposed replacement.
+type ReplacementRequest struct {
+	Original, Candidate, Payer, Recipient, Amount string
+	Nonce, Confirmations                          uint64
+}
+
 type verifiedOrigin struct {
 	Sender common.Address
 	Nonce  uint64
@@ -53,7 +59,9 @@ func (c *Client) origin(ctx context.Context, hash string) (verifiedOrigin, error
 // VerifyReplacement never infers replacement from nonce advancement or a
 // missing receipt alone. The original nonce must have been captured from both
 // providers when it was attached. Both must independently verify the candidate.
-func (v *Verified) VerifyReplacement(ctx context.Context, original, candidate, payer, recipient, amount string, nonce uint64, confirmations uint64) (ReplacementEvidence, error) {
+func (v *Verified) VerifyReplacement(ctx context.Context, request ReplacementRequest) (ReplacementEvidence, error) {
+	original, candidate, payer, recipient, amount := request.Original, request.Candidate, request.Payer, request.Recipient, request.Amount
+	nonce, confirmations := request.Nonce, request.Confirmations
 	if !common.IsHexHash(original) || !common.IsHexHash(candidate) || strings.EqualFold(original, candidate) || !common.IsHexAddress(payer) {
 		return ReplacementEvidence{}, ErrInvalidTransfer
 	}

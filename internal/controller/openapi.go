@@ -47,37 +47,41 @@ func customizeOperation(openapi *huma.OpenAPI, operation *huma.Operation) {
 	addIdempotencyHeaders(operation)
 	addRateLimitResponse(openapi, operation)
 	for code, response := range operation.Responses {
-		if response == nil || response.Ref != "" {
-			continue
-		}
-		if code == "403" {
-			addPermissionDeniedExample(response, operation)
-		}
-		if code == "422" {
-			addValidationExample(response, operation.OperationID)
-		}
-		common, ok := commonProblemResponses[code]
-		if !ok || len(response.Headers) != 0 || len(response.Links) != 0 || len(response.Extensions) != 0 {
-			continue
-		}
-		if response.Description != http.StatusText(common.status) || len(response.Content) != 1 || !isStandardProblemMedia(response.Content[problemMediaType]) {
-			continue
-		}
-		// Share only Huma's standard generated response; keep custom responses intact.
-		if _, exists := openapi.Components.Responses[common.name]; !exists {
-			shared := &huma.Response{Description: common.description, Content: response.Content}
-			if code == "401" {
-				media := *response.Content[problemMediaType]
-				media.Examples = authenticationExamples()
-				shared.Content = map[string]*huma.MediaType{problemMediaType: &media}
-			}
-			addRequestIDHeader(shared)
-			openapi.Components.Responses[common.name] = shared
-		}
-		operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
+		customizeProblemResponse(openapi, operation, code, response)
 	}
 	addRequestIDHeaders(operation)
 	addServiceUnavailableHeader(operation)
+}
+
+func customizeProblemResponse(openapi *huma.OpenAPI, operation *huma.Operation, code string, response *huma.Response) {
+	if response == nil || response.Ref != "" {
+		return
+	}
+	if code == "403" {
+		addPermissionDeniedExample(response, operation)
+	}
+	if code == "422" {
+		addValidationExample(response, operation.OperationID)
+	}
+	common, ok := commonProblemResponses[code]
+	if !ok || len(response.Headers) != 0 || len(response.Links) != 0 || len(response.Extensions) != 0 {
+		return
+	}
+	if response.Description != http.StatusText(common.status) || len(response.Content) != 1 || !isStandardProblemMedia(response.Content[problemMediaType]) {
+		return
+	}
+	// Share only Huma's standard generated response; keep custom responses intact.
+	if _, exists := openapi.Components.Responses[common.name]; !exists {
+		shared := &huma.Response{Description: common.description, Content: response.Content}
+		if code == "401" {
+			media := *response.Content[problemMediaType]
+			media.Examples = authenticationExamples()
+			shared.Content = map[string]*huma.MediaType{problemMediaType: &media}
+		}
+		addRequestIDHeader(shared)
+		openapi.Components.Responses[common.name] = shared
+	}
+	operation.Responses[code] = &huma.Response{Ref: "#/components/responses/" + common.name}
 }
 
 func addRequestIDHeaders(operation *huma.Operation) {

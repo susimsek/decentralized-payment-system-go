@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -348,56 +349,69 @@ func (r *Treasuries) ListTreasuries(ctx context.Context, chainID uint64, limit i
 	}
 	page := treasury.Page{Data: make([]treasury.View, 0)}
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockActiveAccount(tx, p); err != nil {
-			return err
-		}
-		if err := activateDueTreasury(tx, p.Scope, chainID); err != nil {
-			return err
-		}
-		query := tx.Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID)
-		cursor := after
-		if before != nil {
-			cursor = before
-		}
-		if cursor != nil {
-			var anchor entity.Treasury
-			err := tx.Select("id", "created_at").Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&anchor, idCondition, *cursor).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return treasury.ErrInvalidPage
-			}
-			if err != nil {
-				return err
-			}
-			if before != nil {
-				query = query.Where("(created_at, id) > (?, ?)", anchor.CreatedAt, anchor.ID)
-			} else {
-				query = query.Where("(created_at, id) < (?, ?)", anchor.CreatedAt, anchor.ID)
-			}
-		}
-		if status != "" {
-			query = query.Where("status = ?", status)
-		}
-		order := "created_at DESC, id DESC"
-		if before != nil {
-			order = "created_at ASC, id ASC"
-		}
-		var rows []entity.Treasury
-		if err := query.Order(order).Limit(limit + 1).Find(&rows).Error; err != nil {
-			return err
-		}
-		page.HasMore = len(rows) > limit
-		if page.HasMore {
-			rows = rows[:limit]
-		}
-		if before != nil {
-			for l, r := 0, len(rows)-1; l < r; l, r = l+1, r-1 {
-				rows[l], rows[r] = rows[r], rows[l]
-			}
-		}
-		for _, row := range rows {
-			page.Data = append(page.Data, treasuryView(row))
-		}
-		return nil
+		var readErr error
+		page, readErr = readTreasuryPage(tx, p, chainID, limit, after, before, status)
+		return readErr
 	})
 	return page, err
+}
+
+func readTreasuryPage(tx *gorm.DB, p tenancy.Principal, chainID uint64, limit int, after, before *uuid.UUID, status string) (treasury.Page, error) {
+	page := treasury.Page{Data: make([]treasury.View, 0)}
+	if err := lockActiveAccount(tx, p); err != nil {
+		return page, err
+	}
+	if err := activateDueTreasury(tx, p.Scope, chainID); err != nil {
+		return page, err
+	}
+	query, err := treasuryPageQuery(tx, p, chainID, after, before)
+	if err != nil {
+		return page, err
+	}
+	if status != "" {
+		query = query.Where("status = ?", status)
+	}
+	order := "created_at DESC, id DESC"
+	if before != nil {
+		order = "created_at ASC, id ASC"
+	}
+	var rows []entity.Treasury
+	if err := query.Order(order).Limit(limit + 1).Find(&rows).Error; err != nil {
+		return page, err
+	}
+	page.HasMore = len(rows) > limit
+	if page.HasMore {
+		rows = rows[:limit]
+	}
+	if before != nil {
+		slices.Reverse(rows)
+	}
+	for _, row := range rows {
+		page.Data = append(page.Data, treasuryView(row))
+	}
+	return page, nil
+}
+
+func treasuryPageQuery(tx *gorm.DB, p tenancy.Principal, chainID uint64, after, before *uuid.UUID) (*gorm.DB, error) {
+	query := tx.Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID)
+	cursor := after
+	if before != nil {
+		cursor = before
+	}
+	if cursor != nil {
+		var anchor entity.Treasury
+		err := tx.Select("id", "created_at").Where(treasuryScope, p.Scope.AccountID, p.Scope.LiveMode, chainID).First(&anchor, idCondition, *cursor).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, treasury.ErrInvalidPage
+		}
+		if err != nil {
+			return nil, err
+		}
+		if before != nil {
+			query = query.Where("(created_at, id) > (?, ?)", anchor.CreatedAt, anchor.ID)
+		} else {
+			query = query.Where("(created_at, id) < (?, ?)", anchor.CreatedAt, anchor.ID)
+		}
+	}
+	return query, nil
 }

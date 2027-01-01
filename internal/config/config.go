@@ -51,46 +51,7 @@ func Load() (Settings, error) {
 	if databaseURL == "" {
 		return Settings{}, fmt.Errorf("DATABASE_URL is required")
 	}
-	rpcURL := os.Getenv("EVM_RPC_URL")
-	if rpcURL == "" {
-		return Settings{}, fmt.Errorf("EVM_RPC_URL is required")
-	}
-	verificationRPCURL := os.Getenv("EVM_VERIFICATION_RPC_URL")
-	if verificationRPCURL == "" || verificationRPCURL == rpcURL {
-		return Settings{}, fmt.Errorf("EVM_VERIFICATION_RPC_URL must be set to a distinct endpoint")
-	}
-	chainID, err := positiveUint("EVM_CHAIN_ID", 0)
-	if err != nil {
-		return Settings{}, err
-	}
-	liveRPC := os.Getenv("EVM_LIVE_RPC_URL")
-	liveVerification := os.Getenv("EVM_LIVE_VERIFICATION_RPC_URL")
-	liveIDText := os.Getenv("EVM_LIVE_CHAIN_ID")
-	var liveID uint64
-	if liveRPC != "" || liveVerification != "" || liveIDText != "" {
-		if liveRPC == "" || liveVerification == "" || liveRPC == liveVerification || liveIDText == "" {
-			return Settings{}, fmt.Errorf("live EVM configuration requires two distinct endpoints and a chain ID")
-		}
-		liveID, err = positiveUint("EVM_LIVE_CHAIN_ID", 0)
-		if err != nil {
-			return Settings{}, err
-		}
-		if liveID == chainID {
-			return Settings{}, fmt.Errorf("test and live EVM chain IDs must be different")
-		}
-	}
-	testForwarder, err := loadForwarder("EVM_FORWARDER_")
-	if err != nil {
-		return Settings{}, err
-	}
-	liveForwarder, err := loadForwarder("EVM_LIVE_FORWARDER_")
-	if err != nil {
-		return Settings{}, err
-	}
-	if liveForwarder != nil && liveID == 0 {
-		return Settings{}, fmt.Errorf("live forwarder requires live EVM configuration")
-	}
-	confirmations, err := positiveUint("EVM_CONFIRMATIONS", 2)
+	evm, err := loadEVMSettings()
 	if err != nil {
 		return Settings{}, err
 	}
@@ -121,19 +82,7 @@ func Load() (Settings, error) {
 	if err != nil || dbConnMaxLifetime <= 0 {
 		return Settings{}, fmt.Errorf("DB_CONN_MAX_LIFETIME must be a positive duration")
 	}
-	rateTest, err := positiveInt("RATE_LIMIT_TEST_PER_SECOND", 25)
-	if err != nil {
-		return Settings{}, err
-	}
-	rateLive, err := positiveInt("RATE_LIMIT_LIVE_PER_SECOND", 100)
-	if err != nil {
-		return Settings{}, err
-	}
-	rateTestGlobal, err := positiveInt("RATE_LIMIT_TEST_GLOBAL_PER_SECOND", 500)
-	if err != nil {
-		return Settings{}, err
-	}
-	rateAuth, err := positiveInt("RATE_LIMIT_AUTH_FAILURES_PER_MINUTE", 20)
+	rates, err := loadRateSettings()
 	if err != nil {
 		return Settings{}, err
 	}
@@ -146,13 +95,105 @@ func Load() (Settings, error) {
 		return Settings{}, fmt.Errorf("PUBLIC_ORIGIN, ADMIN_KEY_ID and ADMIN_PUBLIC_KEY are required together")
 	}
 	return Settings{
-		Port: port, DatabaseURL: databaseURL, EVMRPCURL: rpcURL, EVMVerificationRPCURL: verificationRPCURL,
-		EVMChainID: chainID, EVMLiveRPCURL: liveRPC, EVMLiveVerificationRPCURL: liveVerification, EVMLiveChainID: liveID, EVMForwarder: testForwarder, EVMLiveForwarder: liveForwarder, Confirmations: confirmations,
+		Port: port, DatabaseURL: databaseURL, EVMRPCURL: evm.rpcURL, EVMVerificationRPCURL: evm.verificationRPCURL,
+		EVMChainID: evm.chainID, EVMLiveRPCURL: evm.liveRPC, EVMLiveVerificationRPCURL: evm.liveVerification, EVMLiveChainID: evm.liveID, EVMForwarder: evm.testForwarder, EVMLiveForwarder: evm.liveForwarder, Confirmations: evm.confirmations,
 		ReconcileInterval: interval, PaymentIntentTTL: intentTTL, RPCTimeout: rpcTimeout, DBMaxOpenConns: dbMaxOpenConns,
 		DBMaxIdleConns: dbMaxIdleConns, DBConnMaxLifetime: dbConnMaxLifetime,
 		PublicOrigin: origin, AdminKeyID: adminID, AdminPublicKey: adminKey,
-		RateTestPerSecond: rateTest, RateLivePerSecond: rateLive, RateTestGlobalPerSecond: rateTestGlobal, RateAuthFailuresPerMinute: rateAuth,
+		RateTestPerSecond: rates.test, RateLivePerSecond: rates.live, RateTestGlobalPerSecond: rates.global, RateAuthFailuresPerMinute: rates.auth,
 	}, nil
+}
+
+type rateSettings struct{ test, live, global, auth int }
+
+func loadRateSettings() (rateSettings, error) {
+	rateTest, err := positiveInt("RATE_LIMIT_TEST_PER_SECOND", 25)
+	if err != nil {
+		return rateSettings{}, err
+	}
+	rateLive, err := positiveInt("RATE_LIMIT_LIVE_PER_SECOND", 100)
+	if err != nil {
+		return rateSettings{}, err
+	}
+	rateTestGlobal, err := positiveInt("RATE_LIMIT_TEST_GLOBAL_PER_SECOND", 500)
+	if err != nil {
+		return rateSettings{}, err
+	}
+	rateAuth, err := positiveInt("RATE_LIMIT_AUTH_FAILURES_PER_MINUTE", 20)
+	if err != nil {
+		return rateSettings{}, err
+	}
+	return rateSettings{test: rateTest, live: rateLive, global: rateTestGlobal, auth: rateAuth}, nil
+}
+
+type evmSettings struct {
+	rpcURL, verificationRPCURL   string
+	chainID                      uint64
+	liveRPC, liveVerification    string
+	liveID                       uint64
+	testForwarder, liveForwarder *Forwarder
+	confirmations                uint64
+}
+
+func loadEVMSettings() (evmSettings, error) {
+	rpcURL := os.Getenv("EVM_RPC_URL")
+	if rpcURL == "" {
+		return evmSettings{}, fmt.Errorf("EVM_RPC_URL is required")
+	}
+	verificationRPCURL := os.Getenv("EVM_VERIFICATION_RPC_URL")
+	if verificationRPCURL == "" || verificationRPCURL == rpcURL {
+		return evmSettings{}, fmt.Errorf("EVM_VERIFICATION_RPC_URL must be set to a distinct endpoint")
+	}
+	chainID, err := positiveUint("EVM_CHAIN_ID", 0)
+	if err != nil {
+		return evmSettings{}, err
+	}
+	live, err := loadLiveEVMSettings(chainID)
+	if err != nil {
+		return evmSettings{}, err
+	}
+	testForwarder, err := loadForwarder("EVM_FORWARDER_")
+	if err != nil {
+		return evmSettings{}, err
+	}
+	liveForwarder, err := loadForwarder("EVM_LIVE_FORWARDER_")
+	if err != nil {
+		return evmSettings{}, err
+	}
+	if liveForwarder != nil && live.chainID == 0 {
+		return evmSettings{}, fmt.Errorf("live forwarder requires live EVM configuration")
+	}
+	confirmations, err := positiveUint("EVM_CONFIRMATIONS", 2)
+	if err != nil {
+		return evmSettings{}, err
+	}
+	return evmSettings{rpcURL: rpcURL, verificationRPCURL: verificationRPCURL, chainID: chainID, liveRPC: live.rpc, liveVerification: live.verification, liveID: live.chainID, testForwarder: testForwarder, liveForwarder: liveForwarder, confirmations: confirmations}, nil
+}
+
+type liveEVMSettings struct {
+	rpc, verification string
+	chainID           uint64
+}
+
+func loadLiveEVMSettings(chainID uint64) (liveEVMSettings, error) {
+	liveRPC := os.Getenv("EVM_LIVE_RPC_URL")
+	liveVerification := os.Getenv("EVM_LIVE_VERIFICATION_RPC_URL")
+	liveIDText := os.Getenv("EVM_LIVE_CHAIN_ID")
+	var liveID uint64
+	var err error
+	if liveRPC != "" || liveVerification != "" || liveIDText != "" {
+		if liveRPC == "" || liveVerification == "" || liveRPC == liveVerification || liveIDText == "" {
+			return liveEVMSettings{}, fmt.Errorf("live EVM configuration requires two distinct endpoints and a chain ID")
+		}
+		liveID, err = positiveUint("EVM_LIVE_CHAIN_ID", 0)
+		if err != nil {
+			return liveEVMSettings{}, err
+		}
+		if liveID == chainID {
+			return liveEVMSettings{}, fmt.Errorf("test and live EVM chain IDs must be different")
+		}
+	}
+	return liveEVMSettings{rpc: liveRPC, verification: liveVerification, chainID: liveID}, nil
 }
 
 func loadForwarder(prefix string) (*Forwarder, error) {

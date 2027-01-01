@@ -165,63 +165,76 @@ func (s *Payments) scanPaymentGroups(ctx context.Context, store discoveryStore, 
 		}
 		active = nil
 		for height, group := range groups {
-			targets := make([]chain.NativeTarget, 0, len(group))
-			for _, payment := range group {
-				targets = append(targets, chain.NativeTarget{Address: *payment.DepositAddress})
-			}
-			scans, err := client.ScanNativeBlockGroup(ctx, height, targets, s.confirmations)
-			// Retry once without a specifically identified uncertain transfer.
-			// This bounds extra RPC work and keeps independent addresses moving.
-			var targetErr *chain.TargetScanError
-			if errors.As(err, &targetErr) && len(group) > 1 && ctx.Err() == nil {
-				remaining := make([]entity.Payment, 0, len(group)-1)
-				remainingTargets := make([]chain.NativeTarget, 0, len(group)-1)
-				for _, payment := range group {
-					if common.HexToAddress(*payment.DepositAddress) == targetErr.Address {
-						if deferErr := store.DeferDiscovery(ctx, payment); deferErr != nil {
-							errs = append(errs, deferErr)
-						}
-						continue
-					}
-					remaining = append(remaining, payment)
-					remainingTargets = append(remainingTargets, chain.NativeTarget{Address: *payment.DepositAddress})
-				}
-				if len(remaining) < len(group) && len(remaining) > 0 {
-					errs = append(errs, diagnostic.Wrap("evm_rpc", "scan payment deposit", err))
-					group = remaining
-					scans, err = client.ScanNativeBlockGroup(ctx, height, remainingTargets, s.confirmations)
-				}
-			}
-			if err != nil {
-				for _, payment := range group {
-					if deferErr := store.DeferDiscovery(ctx, payment); deferErr != nil {
-						errs = append(errs, deferErr)
-					}
-				}
-				errs = append(errs, diagnostic.Wrap("evm_rpc", "scan payment deposits", err))
-				continue
-			}
-			for _, payment := range group {
-				scan, found := scans[common.HexToAddress(*payment.DepositAddress)]
-				if !found {
-					errs = append(errs, errors.New("missing grouped discovery result"))
-					continue
-				}
-				more, err := s.applyDiscoveryScan(ctx, store, payment, scan)
-				if err != nil {
-					errs = append(errs, err)
-					continue
-				}
-				if more {
-					next := *payment.DiscoveryNextBlock + 1
-					payment.DiscoveryNextBlock = &next
-					payment.ReconciliationVersion++
-					active = append(active, payment)
-				}
-			}
+			next, groupErrs := s.scanPaymentGroup(ctx, store, client, height, group)
+			active = append(active, next...)
+			errs = append(errs, groupErrs...)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Payments) scanPaymentGroup(ctx context.Context, store discoveryStore, client groupedDiscoveryChain, height uint64, group []entity.Payment) ([]entity.Payment, []error) {
+	targets := make([]chain.NativeTarget, 0, len(group))
+	for _, payment := range group {
+		targets = append(targets, chain.NativeTarget{Address: *payment.DepositAddress})
+	}
+	scans, err := client.ScanNativeBlockGroup(ctx, height, targets, s.confirmations)
+	group, scans, errs, err := s.retryDiscoveryGroup(ctx, store, client, height, group, scans, err)
+	if err != nil {
+		for _, payment := range group {
+			if deferErr := store.DeferDiscovery(ctx, payment); deferErr != nil {
+				errs = append(errs, deferErr)
+			}
+		}
+		return nil, append(errs, diagnostic.Wrap("evm_rpc", "scan payment deposits", err))
+	}
+	var next []entity.Payment
+	for _, payment := range group {
+		scan, found := scans[common.HexToAddress(*payment.DepositAddress)]
+		if !found {
+			errs = append(errs, errors.New("missing grouped discovery result"))
+			continue
+		}
+		more, applyErr := s.applyDiscoveryScan(ctx, store, payment, scan)
+		if applyErr != nil {
+			errs = append(errs, applyErr)
+			continue
+		}
+		if more {
+			cursor := *payment.DiscoveryNextBlock + 1
+			payment.DiscoveryNextBlock = &cursor
+			payment.ReconciliationVersion++
+			next = append(next, payment)
+		}
+	}
+	return next, errs
+}
+
+// Retry once without an independently identified uncertain transfer.
+func (s *Payments) retryDiscoveryGroup(ctx context.Context, store discoveryStore, client groupedDiscoveryChain, height uint64, group []entity.Payment, scans map[common.Address]chain.NativeScan, err error) ([]entity.Payment, map[common.Address]chain.NativeScan, []error, error) {
+	var targetErr *chain.TargetScanError
+	if !errors.As(err, &targetErr) || len(group) <= 1 || ctx.Err() != nil {
+		return group, scans, nil, err
+	}
+	remaining := make([]entity.Payment, 0, len(group)-1)
+	targets := make([]chain.NativeTarget, 0, len(group)-1)
+	var errs []error
+	for _, payment := range group {
+		if common.HexToAddress(*payment.DepositAddress) == targetErr.Address {
+			if deferErr := store.DeferDiscovery(ctx, payment); deferErr != nil {
+				errs = append(errs, deferErr)
+			}
+			continue
+		}
+		remaining = append(remaining, payment)
+		targets = append(targets, chain.NativeTarget{Address: *payment.DepositAddress})
+	}
+	if len(remaining) < len(group) && len(remaining) > 0 {
+		errs = append(errs, diagnostic.Wrap("evm_rpc", "scan payment deposit", err))
+		group = remaining
+		scans, err = client.ScanNativeBlockGroup(ctx, height, targets, s.confirmations)
+	}
+	return group, scans, errs, err
 }
 
 func (s *Payments) scanPayment(ctx context.Context, store discoveryStore, client discoveryChain, payment entity.Payment) (bool, error) {

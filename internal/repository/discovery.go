@@ -99,28 +99,8 @@ func (r *Payments) ListDeposits(ctx context.Context, paymentID uuid.UUID, limit,
 // ApplyDiscovery fences both the chain checkpoint and the exact payment snapshot.
 // The cursor, hash ownership, final status and append-only event commit together.
 func (r *Payments) ApplyDiscovery(ctx context.Context, expected entity.Payment, observation entity.DiscoveryResult) (bool, error) {
-	if expected.DiscoveryNextBlock == nil || expected.DepositAddress == nil || observation.Height != *expected.DiscoveryNextBlock || observation.Height == math.MaxUint64 || observation.BlockTime.IsZero() {
-		return false, errors.New("invalid discovery observation")
-	}
-	if observation.TransactionHash != "" && (!common.IsHexHash(observation.TransactionHash) || observation.BlockTime.Before(expected.CreatedAt.Truncate(time.Second)) || observation.BlockTime.After(expected.ExpiresAt)) {
-		return false, errors.New("invalid discovered transaction")
-	}
-	for i, transfer := range observation.Transfers {
-		if transfer.TransactionIndex > math.MaxInt64 || (i > 0 && transfer.TransactionIndex <= observation.Transfers[i-1].TransactionIndex) {
-			return false, errors.New("invalid deposit transaction order")
-		}
-	}
-	if observation.TransactionHash != "" {
-		found := false
-		for _, transfer := range observation.Transfers {
-			if strings.EqualFold(transfer.TransactionHash, observation.TransactionHash) && strings.EqualFold(transfer.Sender, expected.PayerAddress) && transfer.AmountWei == expected.AmountWei && transfer.Nonce == observation.TransactionNonce {
-				found = true
-				break
-			}
-		}
-		if !found || expected.Status != entity.PaymentPending {
-			return false, errors.New("matching transfer evidence is missing")
-		}
+	if err := validateDiscoveryObservation(expected, observation); err != nil {
+		return false, err
 	}
 	applied := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -136,38 +116,8 @@ func (r *Payments) ApplyDiscovery(ctx context.Context, expected entity.Payment, 
 			return nil
 		}
 		previousStatus := payment.Status
-		var earlier bool
-		if len(observation.Transfers) > 0 {
-			if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM payment_deposits WHERE payment_id = ?)", payment.ID).Scan(&earlier).Error; err != nil {
-				return err
-			}
-		}
-		for _, transfer := range observation.Transfers {
-			classification, err := classifyDeposit(payment, observation, transfer)
-			if err != nil {
-				return err
-			}
-			timing, amountRelation := depositDimensions(payment, observation, transfer)
-			deposit := entity.PaymentDeposit{ID: uuid.New(), PaymentID: payment.ID, TransactionHash: strings.ToLower(transfer.TransactionHash), TransactionNonce: strconv.FormatUint(transfer.Nonce, 10), SenderAddress: strings.ToLower(transfer.Sender), AmountWei: transfer.AmountWei, Classification: classification, Timing: timing, AmountRelation: amountRelation, SenderMatches: strings.EqualFold(transfer.Sender, payment.PayerAddress), Additional: earlier, BlockNumber: observation.Height, TransactionIndex: transfer.TransactionIndex, BlockHash: observation.BlockHash, BlockTime: observation.BlockTime}
-			insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "transaction_hash"}}, DoNothing: true}).Create(&deposit)
-			if insert.Error != nil {
-				return insert.Error
-			}
-			if insert.RowsAffected == 0 {
-				var existing entity.PaymentDeposit
-				if err := tx.Where("transaction_hash = ?", deposit.TransactionHash).First(&existing).Error; err != nil {
-					return err
-				}
-				if existing.PaymentID != payment.ID || existing.BlockNumber != deposit.BlockNumber || existing.TransactionIndex != deposit.TransactionIndex || !strings.EqualFold(existing.BlockHash, deposit.BlockHash) || !strings.EqualFold(existing.SenderAddress, deposit.SenderAddress) || existing.AmountWei != deposit.AmountWei || existing.TransactionNonce != deposit.TransactionNonce || !existing.BlockTime.Equal(deposit.BlockTime) {
-					return errors.New("conflicting deposit evidence")
-				}
-			}
-			earlier = true
-		}
-		for _, transfer := range observation.Transfers {
-			if err := tx.Exec("DELETE FROM payment_discovery_hints WHERE payment_id = ? AND transaction_hash = ?", payment.ID, strings.ToLower(transfer.TransactionHash)).Error; err != nil {
-				return err
-			}
+		if err := storeDiscoveryDeposits(tx, payment, observation); err != nil {
+			return err
 		}
 		updates := map[string]any{"discovery_next_block": observation.Height + 1, "updated_at": gorm.Expr("CURRENT_TIMESTAMP"), "reconciliation_version": gorm.Expr("reconciliation_version + 1")}
 		status, reason := "", ""
@@ -196,6 +146,77 @@ func (r *Payments) ApplyDiscovery(ctx context.Context, expected entity.Payment, 
 		return nil
 	})
 	return applied && err == nil, err
+}
+
+func storeDiscoveryDeposits(tx *gorm.DB, payment entity.Payment, observation entity.DiscoveryResult) error {
+	var earlier bool
+	if len(observation.Transfers) > 0 {
+		if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM payment_deposits WHERE payment_id = ?)", payment.ID).Scan(&earlier).Error; err != nil {
+			return err
+		}
+	}
+	for _, transfer := range observation.Transfers {
+		if err := storeDiscoveryTransfer(tx, payment, observation, transfer, earlier); err != nil {
+			return err
+		}
+		earlier = true
+	}
+	for _, transfer := range observation.Transfers {
+		if err := tx.Exec("DELETE FROM payment_discovery_hints WHERE payment_id = ? AND transaction_hash = ?", payment.ID, strings.ToLower(transfer.TransactionHash)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func storeDiscoveryTransfer(tx *gorm.DB, payment entity.Payment, observation entity.DiscoveryResult, transfer entity.DiscoveredTransfer, earlier bool) error {
+	classification, err := classifyDeposit(payment, observation, transfer)
+	if err != nil {
+		return err
+	}
+	timing, amountRelation := depositDimensions(payment, observation, transfer)
+	deposit := entity.PaymentDeposit{ID: uuid.New(), PaymentID: payment.ID, TransactionHash: strings.ToLower(transfer.TransactionHash), TransactionNonce: strconv.FormatUint(transfer.Nonce, 10), SenderAddress: strings.ToLower(transfer.Sender), AmountWei: transfer.AmountWei, Classification: classification, Timing: timing, AmountRelation: amountRelation, SenderMatches: strings.EqualFold(transfer.Sender, payment.PayerAddress), Additional: earlier, BlockNumber: observation.Height, TransactionIndex: transfer.TransactionIndex, BlockHash: observation.BlockHash, BlockTime: observation.BlockTime}
+	insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "transaction_hash"}}, DoNothing: true}).Create(&deposit)
+	if insert.Error != nil {
+		return insert.Error
+	}
+	if insert.RowsAffected == 0 {
+		var existing entity.PaymentDeposit
+		if err := tx.Where("transaction_hash = ?", deposit.TransactionHash).First(&existing).Error; err != nil {
+			return err
+		}
+		if existing.PaymentID != payment.ID || existing.BlockNumber != deposit.BlockNumber || existing.TransactionIndex != deposit.TransactionIndex || !strings.EqualFold(existing.BlockHash, deposit.BlockHash) || !strings.EqualFold(existing.SenderAddress, deposit.SenderAddress) || existing.AmountWei != deposit.AmountWei || existing.TransactionNonce != deposit.TransactionNonce || !existing.BlockTime.Equal(deposit.BlockTime) {
+			return errors.New("conflicting deposit evidence")
+		}
+	}
+	return nil
+}
+
+func validateDiscoveryObservation(expected entity.Payment, observation entity.DiscoveryResult) error {
+	if expected.DiscoveryNextBlock == nil || expected.DepositAddress == nil || observation.Height != *expected.DiscoveryNextBlock || observation.Height == math.MaxUint64 || observation.BlockTime.IsZero() {
+		return errors.New("invalid discovery observation")
+	}
+	if observation.TransactionHash != "" && (!common.IsHexHash(observation.TransactionHash) || observation.BlockTime.Before(expected.CreatedAt.Truncate(time.Second)) || observation.BlockTime.After(expected.ExpiresAt)) {
+		return errors.New("invalid discovered transaction")
+	}
+	for i, transfer := range observation.Transfers {
+		if transfer.TransactionIndex > math.MaxInt64 || (i > 0 && transfer.TransactionIndex <= observation.Transfers[i-1].TransactionIndex) {
+			return errors.New("invalid deposit transaction order")
+		}
+	}
+	if observation.TransactionHash != "" && (!matchingDiscoveryTransfer(expected, observation) || expected.Status != entity.PaymentPending) {
+		return errors.New("matching transfer evidence is missing")
+	}
+	return nil
+}
+
+func matchingDiscoveryTransfer(expected entity.Payment, observation entity.DiscoveryResult) bool {
+	for _, transfer := range observation.Transfers {
+		if strings.EqualFold(transfer.TransactionHash, observation.TransactionHash) && strings.EqualFold(transfer.Sender, expected.PayerAddress) && transfer.AmountWei == expected.AmountWei && transfer.Nonce == observation.TransactionNonce {
+			return true
+		}
+	}
+	return false
 }
 
 func depositDimensions(payment entity.Payment, observation entity.DiscoveryResult, transfer entity.DiscoveredTransfer) (string, string) {

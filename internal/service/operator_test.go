@@ -21,7 +21,7 @@ func (s *fakeOperatorStore) ProvisionDetailedAccount(_ context.Context, d tenanc
 	s.calls++
 	return entity.Account{Name: d.Name}, nil, nil
 }
-func (s *fakeOperatorStore) RecoverAccountKeyWithOptions(_ context.Context, _ uuid.UUID, _ bool, _ string, _ string, revoke bool) (repository.IssuedKey, error) {
+func (s *fakeOperatorStore) RecoverAccountKeyWithOptions(_ context.Context, _ uuid.UUID, _ bool, _, _ string, revoke bool) (repository.IssuedKey, error) {
 	s.calls++
 	s.revoke = revoke
 	return repository.IssuedKey{ID: uuid.New()}, nil

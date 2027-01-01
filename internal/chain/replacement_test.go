@@ -86,7 +86,7 @@ func TestReplacementRequiresTwoProviderFinalizedProof(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := newReplacementProvider(), newReplacementProvider()
 			tc.setup(a, b)
-			evidence, err := replacementVerifier(a, b).VerifyReplacement(context.Background(), originalHash, candidateHash, payerAddress, recipientAddress, "100", 5, 2)
+			evidence, err := replacementVerifier(a, b).VerifyReplacement(context.Background(), ReplacementRequest{Original: originalHash, Candidate: candidateHash, Payer: payerAddress, Recipient: recipientAddress, Amount: "100", Nonce: 5, Confirmations: 2})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tc.wantErr)
 			}

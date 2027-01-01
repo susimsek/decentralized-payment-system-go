@@ -338,22 +338,8 @@ func (s *Server) merchantAuthorization(limits *rateLimiter) fiber.Handler {
 		if retry := limits.allowAccount(principal.Scope); retry > 0 {
 			return writeRateLimit(c, retry)
 		}
-		if s.sharedAccountLimiter != nil {
-			limit := s.rateLimits.TestPerSecond
-			if principal.Scope.LiveMode {
-				limit = s.rateLimits.LivePerSecond
-			}
-			ctx, cancel := context.WithTimeout(c.Context(), time.Second)
-			allowed, err := s.sharedAccountLimiter.AllowAccount(ctx, principal.Scope, limit, s.rateLimits.TestGlobalPerSecond)
-			cancel()
-			if err != nil {
-				diagnostic.Log(c.Context(), slog.Default(), "shared rate limiter unavailable", diagnostic.Wrap("postgresql", "check shared rate limit", err))
-				c.Set(retryAfterHeader, "1")
-				return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
-			}
-			if !allowed {
-				return writeRateLimit(c, 1)
-			}
+		if allowed, err := s.checkSharedAccountLimit(c, principal.Scope); !allowed {
+			return err
 		}
 		if c.Endpoint() == nil {
 			return writeProblem(c, newProblem(http.StatusNotFound, ""))
@@ -366,6 +352,28 @@ func (s *Server) merchantAuthorization(limits *rateLimiter) fiber.Handler {
 		}
 		return c.Next()
 	}
+}
+
+func (s *Server) checkSharedAccountLimit(c fiber.Ctx, scope tenancy.Scope) (bool, error) {
+	if s.sharedAccountLimiter == nil {
+		return true, nil
+	}
+	limit := s.rateLimits.TestPerSecond
+	if scope.LiveMode {
+		limit = s.rateLimits.LivePerSecond
+	}
+	ctx, cancel := context.WithTimeout(c.Context(), time.Second)
+	allowed, err := s.sharedAccountLimiter.AllowAccount(ctx, scope, limit, s.rateLimits.TestGlobalPerSecond)
+	cancel()
+	if err != nil {
+		diagnostic.Log(c.Context(), slog.Default(), "shared rate limiter unavailable", diagnostic.Wrap("postgresql", "check shared rate limit", err))
+		c.Set(retryAfterHeader, "1")
+		return false, writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
+	}
+	if !allowed {
+		return false, writeRateLimit(c, 1)
+	}
+	return true, nil
 }
 
 func (s *Server) Handler() *fiber.App {

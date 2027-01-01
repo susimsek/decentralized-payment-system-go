@@ -44,7 +44,7 @@ type replacementFakeChain struct {
 	calls    int
 }
 
-func (c *replacementFakeChain) VerifyReplacement(_ context.Context, _, _, _, _, _ string, _, _ uint64) (chain.ReplacementEvidence, error) {
+func (c *replacementFakeChain) VerifyReplacement(_ context.Context, _ chain.ReplacementRequest) (chain.ReplacementEvidence, error) {
 	c.calls++
 	return c.evidence, c.err
 }
