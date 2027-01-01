@@ -233,7 +233,7 @@ func (s *Server) Handler() *fiber.App {
 		if s.operatorVerifier == nil || s.operator == nil {
 			return writeProblem(c, newProblem(http.StatusServiceUnavailable, ""))
 		}
-		req, err := http.NewRequestWithContext(c.Context(), c.Method(), "http://internal.invalid"+c.OriginalURL(), bytes.NewReader(c.Body()))
+		req, err := http.NewRequestWithContext(c.Context(), c.Method(), "https://internal.invalid"+c.OriginalURL(), bytes.NewReader(c.Body()))
 		if err != nil {
 			return writeProblem(c, signatureProblem(admin.ErrInvalidSignature))
 		}
